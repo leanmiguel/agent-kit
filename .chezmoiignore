@@ -1,0 +1,5 @@
+.jj
+.jj/**
+README.md
+**/__pycache__
+**/*.pyc

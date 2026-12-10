@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Portable Jujutsu workspace manager (`jw`) without Fish dependency."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def ws_base() -> Path:
+    raw = os.environ.get("JJ_WORKSPACES_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / "Developer/work/jj-workspaces"
+
+
+def run_jj(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["jj", "--no-pager", *args],
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def shared_repo(workspace_root: Path) -> Path | None:
+    repo_entry = workspace_root / ".jj/repo"
+    try:
+        if repo_entry.is_dir():
+            return repo_entry.resolve(strict=True)
+        if repo_entry.is_file():
+            ref = repo_entry.read_text(encoding="utf-8").strip()
+            return (workspace_root / ".jj" / ref).resolve(strict=True)
+    except OSError:
+        return None
+    return None
+
+
+def repository_root() -> Path | None:
+    res = subprocess.run(
+        ["jj", "--no-pager", "--ignore-working-copy", "workspace", "root"],
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return None
+    ws_root = Path(res.stdout.strip())
+    shared = shared_repo(ws_root)
+    if shared is None:
+        return None
+    return shared.parent.parent
+
+
+def collect_records(repo_root: Path) -> list[tuple[float, str, Path, str]]:
+    shared = shared_repo(repo_root)
+    if shared is None:
+        return []
+    repo_name = repo_root.name
+    base = ws_base()
+    work_root = base.parent
+
+    candidates: list[Path] = [repo_root]
+    for pattern_dir in (
+        base / repo_name,
+        base,
+        work_root,
+        Path("/tmp"),
+    ):
+        if not pattern_dir.is_dir():
+            continue
+        if pattern_dir == base / repo_name:
+            candidates.extend(sorted(pattern_dir.iterdir()))
+        else:
+            candidates.extend(sorted(p for p in pattern_dir.iterdir() if p.name.startswith(f"{repo_name}-")))
+
+    res = subprocess.run(
+        [
+            "jj",
+            "--no-pager",
+            "--ignore-working-copy",
+            "-R",
+            str(repo_root),
+            "workspace",
+            "list",
+            "-T",
+            'if(root, name ++ "\\t" ++ root ++ "\\n")',
+        ],
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return []
+
+    registered: list[tuple[str, Path]] = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        name, raw_root = parts
+        try:
+            registered.append((name, Path(raw_root).resolve(strict=True)))
+        except OSError:
+            continue
+
+    seen_paths: set[Path] = set()
+    records: list[tuple[float, str, Path, str]] = []
+    for cand in candidates:
+        if not (cand / ".jj/repo").exists():
+            continue
+        if shared_repo(cand) != shared:
+            continue
+        try:
+            cand_real = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if cand_real in seen_paths:
+            continue
+        seen_paths.add(cand_real)
+
+        for ws_name, reg_root in registered:
+            if reg_root != cand_real:
+                continue
+            checkout = cand_real / ".jj/working_copy/checkout"
+            try:
+                touched = checkout.stat().st_mtime
+            except OSError:
+                touched = 0.0
+            cid_res = subprocess.run(
+                [
+                    "jj",
+                    "--no-pager",
+                    "--ignore-working-copy",
+                    "-R",
+                    str(cand_real),
+                    "log",
+                    "-r",
+                    "@",
+                    "--no-graph",
+                    "-T",
+                    "change_id.shortest(8)",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            change_id = cid_res.stdout.strip() if cid_res.returncode == 0 else "?"
+            records.append((touched, ws_name, cand_real, change_id))
+            break
+
+    records.sort(key=lambda r: r[0], reverse=True)
+    return records
+
+
+def print_usage(stream=sys.stdout) -> None:
+    print("usage: jw [workspace|stale]", file=stream)
+    print("       jw add <workspace> [jj workspace add options]", file=stream)
+    print("       jw delete <workspace>", file=stream)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+
+    if args and args[0] in ("-h", "--help", "help"):
+        print_usage(sys.stdout)
+        return 0
+
+    repo_root = repository_root()
+    if repo_root is None:
+        print("jw: not inside a Jujutsu workspace", file=sys.stderr)
+        return 1
+
+    if args and args[0] == "add":
+        if len(args) < 2:
+            print_usage(sys.stderr)
+            return 2
+        workspace_name = args[1]
+        if "/" in workspace_name or not NAME_RE.fullmatch(workspace_name):
+            print(
+                "jw: workspace names may contain letters, numbers, dots, underscores, and hyphens (no '/')",
+                file=sys.stderr,
+            )
+            return 2
+        destination = ws_base() / repo_root.name / workspace_name
+        if destination.exists():
+            print(f"jw: destination already exists: {destination}", file=sys.stderr)
+            return 1
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["jj", "--no-pager", "workspace", "add", "--name", workspace_name, *args[2:], str(destination)],
+            cwd=str(repo_root),
+        )
+        if res.returncode != 0:
+            return res.returncode
+        print(f"Created workspace {workspace_name} at {destination}")
+        return 0
+
+    records = collect_records(repo_root)
+
+    if args and args[0] == "delete":
+        if len(args) != 2:
+            print_usage(sys.stderr)
+            return 2
+        workspace_name = args[1]
+        for _, name, ws_path, _ in records:
+            if name != workspace_name:
+                continue
+            if ws_path == repo_root.resolve():
+                print("jw: refusing to delete the repository's primary workspace", file=sys.stderr)
+                return 1
+            forget_res = subprocess.run(
+                ["jj", "--no-pager", "--ignore-working-copy", "-R", str(repo_root), "workspace", "forget", workspace_name]
+            )
+            if forget_res.returncode != 0:
+                return forget_res.returncode
+            try:
+                shutil.rmtree(ws_path)
+            except OSError as exc:
+                print(
+                    f"jw: workspace was forgotten, but its directory could not be removed: {ws_path} ({exc})",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Deleted workspace {workspace_name} at {ws_path}")
+            return 0
+        print(f"jw: unknown workspace '{workspace_name}'", file=sys.stderr)
+        return 1
+
+    now = time.time()
+    if not args:
+        print(f"{'WORKSPACE':<30} {'CHANGE':<10} {'AGE':<6} PATH")
+        for touched, name, ws_path, change_id in records:
+            age_days = max(0, int((now - touched) // 86400))
+            print(f"{name:<30} {change_id:<10} {age_days:>4}d {ws_path}")
+        print()
+        print("Create a managed workspace with: jw add <workspace>")
+        return 0
+
+    if len(args) != 1:
+        print_usage(sys.stderr)
+        return 2
+
+    if args[0] == "stale":
+        stale_count = 0
+        for touched, name, ws_path, _ in records:
+            age_days = max(0, int((now - touched) // 86400))
+            if age_days >= 30:
+                print(f"{name:<30} {age_days:>4}d {ws_path}")
+                stale_count += 1
+        if stale_count == 0:
+            print("No workspaces have been inactive for 30 days.")
+        else:
+            print("Delete one with: jw delete <workspace> (or check jj-workspace-cleanup status)")
+        return 0
+
+    target_name = args[0]
+    for _, name, ws_path, _ in records:
+        if name == target_name:
+            print(ws_path)
+            return 0
+
+    print(f"jw: unknown workspace '{target_name}'", file=sys.stderr)
+    print("Run 'jw' to list workspaces for this repository.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

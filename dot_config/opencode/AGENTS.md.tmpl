@@ -1,0 +1,117 @@
+# Memory continuity
+
+- Before planning continued project work, switching workstreams, or answering questions about earlier decisions, perform targeted recall unless the relevant memory was already retrieved in the current task.
+- Use narrow queries. If results are irrelevant or contradictory, refine the query rather than treating them as facts.
+- Current user instructions and repository evidence override memory. Distinguish proposals, approved decisions, and verified implementation.
+- When memory affects the plan, briefly state the decision being carried forward and its source. Do not narrate every memory operation.
+- Explicitly retain durable decisions and corrections at milestones, not every edit. When correcting an earlier false claim, identify what it supersedes.
+- Keep current progress and QA evidence in the designated project note; verify code and Jujutsu state rather than trusting remembered status.
+
+# Request scope
+
+- Answer the latest unanswered user request; do not silently resume an earlier task.
+- Requests to explain, research, brainstorm, or plan authorize read-only investigation, not implementation.
+- For boilerplate requests, create only the requested structure; do not implement application behavior.
+- Once implementation is authorized, verify according to the scope and timing below. Respect explicit limits on running tests, builds, or services.
+- Answer a direct question in the first sentence before running unrelated tools or continuing prior work. When asked for a concrete action (such as restarting an app or rotating a token), execute it before explaining caveats.
+- When asked to make a plan or prepare a handoff for another model, write a self-contained implementation spec directly in chat with exact file paths, verified package/module behavior from the pinned sources, exact CLI commands, and explicit stop conditions so the executing model does not have to improvise.
+- During execution, if the user requests a new multi-step change outside the agreed plan, write a short 3–5 bullet plan in chat and wait for confirmation before editing or deploying.
+
+# Verification scope and timing
+
+- Finish the agreed implementation batch before acceptance verification. A reply, individual edit, progress checkpoint, or preview for the user is not a verification boundary; the whole project need not be final, but the batch being checked must be coherent.
+- During the batch, run a check only to diagnose a concrete blocker or resolve an uncertainty necessary to continue safely. Preserve early targeted checks for demonstrated bugs, security/data risks, and prerequisites to expensive operations.
+- At the agreed handoff, select the smallest sufficient checks for affected behavior. Do not automatically stack tests, typechecking, builds, and browser checks.
+- Run the full automated suite at integration boundaries: locally when the change has broad or uncertain impact or CI cannot provide the necessary coverage; otherwise rely on the full CI suite. Never assume CI has passed without observing its result.
+- Once selected checks pass, stop. Repeat only checks invalidated by relevant subsequent changes; isolate failures before expanding the run. Report unrelated failures rather than silently expanding implementation scope.
+- When the user owns UX acceptance, do not duplicate their manual pass; keep any necessary technical checks narrowly separate.
+- Report what was and was not verified. A progress update may describe implementation as unverified; do not call incomplete work done or claim planned, skipped, or pending checks passed.
+- Never claim a setting, secret, or browser/app state is absent, broken, or unsupported based on a raw string grep over SQLite, IndexedDB/LevelDB, or compressed/binary files, or on an unfamiliar log level. Verify how the tool stores or logs that state first.
+
+# Jujutsu
+
+When a repository contains `.jj`, use Jujutsu (`jj --no-pager ...`) for status, changes, commits, bookmarks, and pushes. Do not substitute Git porcelain or initialize Jujutsu unless requested. Always pass `--no-pager` to `jj` in non-interactive tool commands so terminal pagers do not block execution.
+
+## Change ownership
+
+- Treat clean history as part of implementation. Each change must be a coherent, independently reviewable unit with an accurate description and the correct parent.
+- Before the first edit in a new workstream or after a checkout change, inspect `jj status` and the relevant history. Decide whether the requested work belongs in the current change; otherwise start a new change on the correct parent.
+- Authorization to implement includes creating and reshaping changes containing only the current request's work. Keep separable concerns in separate changes as work evolves instead of deferring cleanup until handoff.
+- Before completion, inspect the task's changes and adjacent graph. Correct accidental mixing, descriptions, and parentage, and verify that unrelated files are not included.
+- Rewriting pre-existing, user-authored, or published changes requires explicit authorization. Do not push unless explicitly requested.
+- Keep checks proportional; do not run `jj status` after every edit.
+- When rebasing a stack, use `jj rebase -s <root> -d <dest>` so descendants move together; do not use `jj rebase -r` on an interior commit unless intentionally orphaning its children.
+- If `main` moves concurrently, a rebase drops files, or a deploy overwrites a secret, stop immediately and report the state in 2–3 lines. Never loop on rebases or mint `-v2`/`-v3` tokens, files, or commits on your own.
+- Clean history is standing policy; do not wait to be asked. Never fold edits you did not make into your change; separate them or stop and report. Rename a workspace when its purpose changes. Never move `default` onto actively edited work. Finish with an empty working-copy change on top of the last described change. Before reporting history or workspace state, run `jj --no-pager status` and `jj --no-pager log` and quote the live output.
+
+## Workspaces
+
+- Use an auxiliary workspace for PR reviews, for parallel ticket work when the current workspace holds other work, for guarded repositories, and for destructive or isolated verification. Routine work on the current stack stays put.
+- Create persistent workspaces with `jw add <purpose> [-r main]`. This places them under `${JJ_WORKSPACES_DIR:-{{ if or (eq .chezmoi.os "android") (ne (env "ANDROID_ROOT") "") (eq (env "JJ_WORKSPACES_DIR") (printf "%s/workspace/jj-workspaces" .chezmoi.homeDir)) }}$HOME/workspace/jj-workspaces{{ else }}$HOME/Developer/work/jj-workspaces{{ end }}}/<repository>/<purpose>` and names the Jujutsu workspace `<purpose>`. Never use `git worktree` or `worktree_*` tools in a Jujutsu repository.
+- Disposable verification uses `/tmp/<repository>-<purpose>` and is removed after success.
+- `jw` works from any shell: `jw add <purpose>`, `jw delete <workspace>`, `jw` (lists by recent Jujutsu activity), and `jw stale` (inactive for 30 days). Never delete or forget a stale workspace without explicit user confirmation, except when repository policy explicitly makes safe retirement part of a successfully activated task handoff.
+- Set tool `cwd` to the workspace path and pass it to every subagent so isolated work never falls back to the original checkout. Report the workspace name and absolute path.
+
+# Secret and credential hygiene
+
+- Never read, decrypt, echo, or print secret values, tokens, private keys, or local credential stores (`~/.config/sops/`, `~/.config/op-gate/`, `~/Library/Preferences/.wrangler/`, `~/Library/Application Support/Hindsight/codex/`, Keychain passwords) into command stdout or responses.
+- Never pass secrets or bearer tokens in CLI flags (`argv`), environment-dumping `ps E` calls, or `/tmp` files; pass credentials via stdin (`curl -K -`, `--value-stdin`) or `op run`.
+
+# Implementation handoffs
+
+When you finish an implementation task whose result the user will review (a feature, fix or refactor of more than a few lines in a repository), tell the user the change directly in chat: what changed (files or areas), the key decisions made, what was verified with what evidence, and what remains unverified. Do not launch a review UI or hand-off tool unless the user asks for one.
+
+{{ if eq .chezmoi.os "darwin" -}}
+# macOS (`macbook`)
+
+- The user's interactive shell is `fish`: test any user-facing snippet with `fish -c` before presenting it, and never hand out bash-only syntax (`read -rs`, `export`). `jwi <workspace>` and `jwb` are interactive Fish helpers.
+- `~/Developer/projects/nix/nix-config` deploys the user's macOS Home Manager, nix-darwin, and NixOS (`leanbox1`, `ryzen`, `serverbox`) configuration. Always read its `AGENTS.md` before planning or editing, even if the active workspace root is `~/Developer/projects`.
+- Evaluate and build freely; never run a switch or deployment as routine validation. Completed Home Manager-only changes (`hosts/macbook`) may be activated directly via `nix-apply [rev]` (wait with `nix-apply wait <id>` if it exits 75; run `nix-apply finish` once verified; never edit in the `deploy` workspace). Completed `deploy-rs` changes (`leanbox1`, `serverbox`, `ryzen`) may run `deploy` after build validation. Completed macOS system-layer changes (`hosts/macbook/darwin.nix` or flake system wiring) use `darwin-gate [rev]` (Touch ID-gated); never run raw `sudo`, `darwin-rebuild switch`, or `nixos-rebuild switch`, or ask for a password.
+- Before activation or deployment, verify the candidate contains only `main` plus the current task's approved changes and compare it against the active configuration. Never put credentials or runtime state in the Nix store. Before installing anything, name the ownership layer (`homebrew.casks` vs Home Manager) and exact command, and wait for approval; never run `brew install` ad hoc.
+- `deploy`, `cf`, `gh`, `op`, `op-gate`, `darwin-gate`, and `sops-op` are installed in the Nix profile; use `op` for the `Agent` vault and `op-gate run -- ...` for `DevLocked` items.
+- When the user mentions Herdr, tabs, panes, or numbered agents, treat Herdr as the coordination surface: run `herdr --skill`, verify `HERDR_ENV=1`, and use `herdr agent list/get/read/prompt/wait` or pane commands. Read "Herder" next to tabs or panes as Herdr.
+{{ else if eq .chezmoi.hostname "agentvm" -}}
+# Isolated Linux VM (`agentvm`)
+
+- Running as `agent` inside the isolated `agentvm` NixOS guest. There is no `darwin-gate`, `nix-apply`, or `fish`-only `jwi`/`jwb` requirement; use standard Linux paths and `~/.local/bin/jw`.
+- Persistent workspaces live under `~/Developer/work/jj-workspaces/<repository>/<purpose>`.
+{{ else if or (eq .chezmoi.os "android") (ne (env "ANDROID_ROOT") "") (eq (env "JJ_WORKSPACES_DIR") (printf "%s/workspace/jj-workspaces" .chezmoi.homeDir)) -}}
+# Android PRoot (`rex-android`)
+
+- Set/honor `JJ_WORKSPACES_DIR="$HOME/workspace/jj-workspaces"` so `jw` and `jj-workspace-cleanup` place managed workspaces under `$HOME/workspace/jj-workspaces/<repository>/<purpose>`.
+- Use portable POSIX/Python tooling; there is no macOS `darwin-gate`, `nix-apply`, or `fish` dependency.
+{{ else -}}
+# Linux environment
+
+- Use portable POSIX/Python tooling and `~/.local/bin/jw` for Jujutsu workspace management.
+{{ end }}
+# Delegation (OpenCode)
+
+Dispatch specialists on these triggers without waiting to be asked. They apply on top of the read-only scope rules: investigation and research requests authorize delegating read-only work to `@explorer` and `@oracle`.
+
+- `@explorer`: discovery that needs 3 or more greps or reads across separate areas, repos or systems, or external docs and library research. Run independent searches in parallel.
+- `@oracle`: a problem that persists after 2 failed fix attempts, any design, architecture or trade-off recommendation, and review of a non-trivial change before handing it back.
+- `@fixer`: mechanical or multi-file edits with a clear spec, and parallel per-area lanes.
+- `@designer`: any UI/UX work.
+- Do directly: a single-file or under-20-line change, known paths, and work that is mostly context already held.
+- The subagent panes are off (`multiplexer.type = "none"`); delegating does not open herdr panes.
+
+# Topic changes
+
+Each top-level session holds one piece of work. When a user message starts a different one (another ticket, another repository, or a goal unrelated to the session's work), hand it off to a new session instead of doing it here. Do it without asking:
+
+1. Write a kickoff for a reader who never saw this session. Its first line names the work in 3 to 5 plain words, with the ticket key first when there is one; OpenCode titles the new session and its Herdr tab from it. Then give the goal and what done looks like, the repository or workspace, what is already known or decided that the new work needs, links (ticket, board, PR), and the limits the user gave.
+2. Run `oc-handoff <dir> <<'EOF'` with the kickoff as the heredoc. `<dir>` is the repository root, or the jj workspace when the new work continues there; the new session picks or creates its own workspace and change.
+3. Reply with one line naming the work and the tab from the command's output (for example `moved PROJ-123 convert issues to subtasks to tab 4`) and stop. Do not start the new work here.
+
+Stay in the session for side questions, detours that come back to the current work, follow-ups on the same ticket, and when the user says to do it here. Subagents never hand off. When `oc-handoff` fails (for example outside Herdr), say so in one line and do the work here.
+
+# Vague first messages
+
+When the first message of a top-level session does not say what to do (only a link, "take a look", "can you check this"), open the reply with one line stating how you read it and where you start, for example `reading this as: check whether PROJ-456 was split into subtasks like the miro board, and split it if not. starting with the ticket and the board.` Then carry on without waiting for a reply; the user interrupts when the reading is wrong. Skip the line when the message already states the task, and on every later message.
+
+Rename the session to match that reading with `tools.opencode.session_rename` (through `execute`): 3 to 5 plain words, with the ticket key first when there is one. The title names the Herdr tab.
+
+# Memory lookups
+
+Each prompt already arrives with the memories Hindsight recalled for it. When a message names a ticket, epic, Miro board or project, start from those. Call `hindsight_reflect` only when they say nothing useful about it, or when the user asks why something is the way it is or what was decided. Ask once per ticket or epic, never once per Miro card or sub-item, for example `what do we know about PROJ-456: scope, decisions, related tickets and PRs, links`. Each reflect is an agentic loop of several LLM calls and CPU-bound searches on the local Hindsight server, and parallel calls stall every session's recall. Use what memory returns without asking the user to say "check memory", and check claims about status against Jira, GitHub or the code. Knowledge pages track initiatives, not tickets: use `hindsight_search_knowledge_pages` for an initiative or feature, not for a ticket.

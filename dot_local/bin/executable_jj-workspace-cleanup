@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Scoped, recoverable JJ workspace lifecycle. Runtime data never enters Nix."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+
+class CleanupError(Exception):
+    pass
+
+
+def safe_name(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value) is not None
+
+
+def ws_base():
+    raw = os.environ.get('JJ_WORKSPACES_DIR')
+    base = Path(raw).expanduser() if raw else (Path.home() / 'Developer/work/jj-workspaces')
+    try:
+        return base.resolve()
+    except OSError:
+        return base
+
+
+def is_within(path, parent):
+    try:
+        p = Path(path).resolve()
+        base = Path(parent).resolve()
+        return p == base or base in p.parents
+    except OSError:
+        return False
+
+
+def absolute(value, label):
+    if not isinstance(value, str) or not value.startswith('/') or any(c in value for c in '\t\r\n') or os.path.normpath(value) != value:
+        raise CleanupError(f'{label}: expected a normalized absolute path without tabs/newlines')
+    return Path(value)
+
+
+def no_symlinks(path):
+    for component in [*reversed(path.parents), path]:
+        try:
+            if component.is_symlink():
+                raise CleanupError(f'{component}: symlinked path component')
+        except OSError as exc:
+            raise CleanupError(f'{component}: {exc}') from exc
+
+
+def private_dir(path):
+    no_symlinks(path)
+    missing = []
+    for component in [*reversed(path.parents), path]:
+        if not component.exists():
+            missing.append(component)
+    for component in missing:
+        component.mkdir(mode=0o700, exist_ok=True)
+    no_symlinks(path)
+    if not path.is_dir() or path.stat().st_uid != os.getuid():
+        raise CleanupError(f'{path}: expected a same-user runtime directory')
+    os.chmod(path, 0o700)
+
+
+def load_json(path):
+    try:
+        with path.open() as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or data.get('schema_version') != 1:
+            raise ValueError('unsupported schema_version (expected 1)')
+        return data
+    except (OSError, ValueError) as exc:
+        raise CleanupError(f'{path}: {exc}') from exc
+
+
+def atomic_json(path, data):
+    private_dir(path.parent)
+    if path.is_symlink():
+        raise CleanupError(f'{path}: symlinked state file')
+    tmp = path.with_name(f'.{path.name}-{uuid.uuid4().hex}')
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, sort_keys=True, indent=2, allow_nan=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def policy(path):
+    data = load_json(path)
+    for key in ('jj_binary', 'state_root', 'archive_root'):
+        absolute(data.get(key), f'{path}: {key}')
+    for key in ('merged_idle_seconds', 'archive_idle_seconds'):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise CleanupError(f'{path}: {key}: expected positive finite seconds')
+    if data['merged_idle_seconds'] >= data['archive_idle_seconds']:
+        raise CleanupError(f'{path}: merged grace must be shorter than archive grace')
+    repos = data.get('repositories')
+    if not isinstance(repos, list) or not repos:
+        raise CleanupError(f'{path}: repositories must be a nonempty list')
+    paths = [data['state_root'], data['archive_root']]
+    for repo in repos:
+        if not isinstance(repo, dict):
+            raise CleanupError(f'{path}: invalid repository')
+        for key in ('root', 'managed_root'):
+            paths.append(str(absolute(repo.get(key), f'{path}: {key}')))
+        aliases = repo.get('directory_aliases', {})
+        if not isinstance(aliases, dict) or any(not safe_name(k) or not safe_name(v) for k, v in aliases.items()) or len(set(aliases.values())) != len(aliases):
+            raise CleanupError(f'{path}: unsafe or duplicate directory aliases')
+        excluded = repo.get('exclude_workspaces', [])
+        if not isinstance(excluded, list) or any(not safe_name(w) for w in excluded):
+            raise CleanupError(f'{path}: exclude_workspaces must be a list of safe workspace names')
+    if len(set(paths)) != len(paths):
+        raise CleanupError(f'{path}: runtime, repository and managed roots must be distinct')
+    for a in paths:
+        for b in paths:
+            if a != b and Path(a) in Path(b).parents:
+                raise CleanupError(f'{path}: configured roots must not contain one another: {a}, {b}')
+    for key in ('state_root', 'archive_root'):
+        no_symlinks(Path(data[key]))
+    return data
+
+
+def execute(argv, timeout=30, env=None, cwd=None, require_complete=False):
+    # A timeout kills only this command's group, never a caller or unrelated job.
+    proc = subprocess.Popen([str(a) for a in argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True, env=env, cwd=cwd)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise CleanupError(f'{argv[0]}: command timed out after {timeout}s')
+    if proc.returncode:
+        # No credential or remote URL output from unattended commands.
+        raise CleanupError(f'{argv[0]} {" ".join(str(a) for a in argv[1:3])}: exit {proc.returncode}')
+    if require_complete and err.strip():
+        raise CleanupError(f'{argv[0]}: incomplete inventory (stderr diagnostics)')
+    return out
+
+
+class Engine:
+    def __init__(self, config, config_path=None):
+        self.config = config
+        self.restore_prefix = 'jj-workspace-cleanup'
+        if config_path is not None:
+            self.restore_prefix += ' --config ' + shlex.quote(str(Path(config_path).absolute()))
+        self.jj_binary = config['jj_binary']
+        try:
+            version = execute([self.jj_binary, '--version'])
+        except OSError as exc:
+            raise CleanupError(f'{self.jj_binary}: unavailable: {exc}') from exc
+        match = re.search(r'jj (\d+)\.(\d+)\.(\d+)', version)
+        if not match or tuple(map(int, match.groups())) < (0, 40, 0):
+            raise CleanupError(f'{self.jj_binary}: JJ >=0.40 required')
+        self.state_root = Path(config['state_root'])
+        self.archive_root = Path(config['archive_root'])
+
+    def jj(self, root, *args, op='@', snapshot=False):
+        flags = [] if snapshot else ['--ignore-working-copy', '--at-op=' + op]
+        return execute([self.jj_binary, *flags, '--no-pager', '-R', root, *args], cwd=root)
+
+    @staticmethod
+    def shared(root, relative_root=None):
+        entry = Path(root) / '.jj/repo'
+        if entry.is_dir():
+            return str(entry.resolve(strict=True))
+        try:
+            ref = entry.read_text().strip()
+            base = Path(relative_root) / '.jj' if relative_root is not None else entry.parent
+            return str(Path(os.path.normpath(base / ref)).resolve(strict=True))
+        except OSError as exc:
+            raise CleanupError(f'{entry}: cannot resolve shared store: {exc}') from exc
+
+    def selected(self, requested=None):
+        requested = requested or os.environ.get('JJ_WORKSPACE_ROOT')
+        if not requested:
+            return self.config['repositories']
+        shared = self.shared(Path(requested).absolute())
+        matches = [r for r in self.config['repositories'] if self.shared(r['root']) == shared]
+        if len(matches) != 1:
+            raise CleanupError('Repository not enabled for cleanup')
+        return matches
+
+    @contextlib.contextmanager
+    def lock(self):
+        private_dir(self.state_root)
+        path = self.state_root / 'cleanup.lock'
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('Cleanup already running')
+                yield False
+                return
+            yield True
+        finally:
+            os.close(fd)
+
+    def records(self, repo):
+        out = self.jj(repo['root'], 'workspace', 'list', '-T',
+                      'name ++ "\\t" ++ if(root, root, "") ++ "\\t" ++ target.commit_id() ++ "\\n"')
+        records = {}
+        for line in out.splitlines():
+            fields = line.split('\t')
+            if len(fields) != 3 or fields[0] in records:
+                raise CleanupError('Malformed or duplicate native workspace registration')
+            name, root, head = fields
+            # JJ 0.40 canonicalizes root and renders an inline error after a
+            # move. Recover only its explicit ENOENT lexical path; validation
+            # still rejects missing roots outside transaction reconciliation.
+            missing = re.fullmatch(r'<Error: Failed to resolve workspace root: ' +
+                                   re.escape(name) + r': (/.+): No such file or directory \(os error 2\)>', root)
+            if missing:
+                root = os.path.normpath(missing[1])
+            records[name] = {'name': name, 'path': root, 'head': head}
+        return records
+
+    def head(self, root, revision='@', op='@'):
+        return self.jj(root, 'log', '-r', revision, '--no-graph', '-T', 'commit_id ++ "\\n"', op=op).strip()
+
+    def metadata(self, repo, head):
+        out = self.jj(repo['root'], 'log', '-r', head, '--no-graph', '-T',
+                      'parents.map(|p| p.commit_id()).join(" ") ++ "\\n" ++ empty ++ "\\n" ++ description')
+        parents, empty, description = out.split('\n', 2)
+        return {'head': head, 'parents': parents.split(), 'empty': empty == 'true',
+                'description': description}
+
+    def substantive(self, repo, head):
+        meta = self.metadata(repo, head)
+        if meta['empty'] and not meta['description'] and len(meta['parents']) == 1:
+            return meta['parents'][0]
+        return head
+
+    def unlanded(self, repo, head, remote):
+        if not remote:
+            return None
+        base = self.substantive(repo, head)
+        return len(self.jj(repo['root'], 'log', '-r',
+                           f'ancestors({base}) ~ ancestors({remote})',
+                           '--no-graph', '-T', 'commit_id ++ "\\n"').splitlines())
+
+    def remote(self, repo, fetch=False):
+        # Also recheck URL identity without fetching, immediately before moves.
+        remotes = self.jj(repo['root'], 'git', 'remote', 'list').splitlines()
+        origin = [s.split(maxsplit=1)[1] for s in remotes if s.startswith('origin ')]
+        if len(origin) != 1 or re.search(r'https?://[^/]*@', origin[0]):
+            raise CleanupError('Missing or unsafe origin remote')
+        state = self.read_state(repo)
+        if state.get('origin_url') not in (None, origin[0]):
+            raise CleanupError('Unexpected origin remote change')
+        if fetch:
+            env = dict(os.environ, GIT_TERMINAL_PROMPT='0', SSH_ASKPASS_REQUIRE='never')
+            execute([self.jj_binary, '--ignore-working-copy', '--at-op=@', '--no-pager',
+                     '-R', repo['root'], 'git', 'fetch', '--remote', 'origin', '--branch', 'main'],
+                    timeout=30, env=env)
+            state['origin_url'] = origin[0]
+            atomic_json(self.state_path(repo), state)
+        head = self.head(repo['root'], 'main@origin')
+        if not re.fullmatch(r'[0-9a-f]{40,64}', head):
+            raise CleanupError('Missing/conflicted main@origin')
+        return head
+
+    def state_path(self, repo):
+        digest = hashlib.sha256(self.shared(repo['root']).encode()).hexdigest()
+        return self.state_root / digest / 'state.json'
+
+    def read_state(self, repo):
+        path = self.state_path(repo)
+        no_symlinks(path)
+        if not path.exists():
+            return {'schema_version': 1, 'observations': {}}
+        data = load_json(path)
+        if not isinstance(data.get('observations'), dict):
+            raise CleanupError(f'{path}: invalid observations')
+        for name, obs in data['observations'].items():
+            if not safe_name(name) or not isinstance(obs, dict):
+                raise CleanupError(f'{path}: invalid observation {name}')
+            for key in ('root', 'head', 'fingerprint'):
+                if not isinstance(obs.get(key), str):
+                    raise CleanupError(f'{path}: {name}: invalid {key}')
+            absolute(obs['root'], f'{path}: {name}: root')
+            if not re.fullmatch(r'[0-9a-f]{40,64}', obs['head']) or not re.fullmatch(r'[0-9a-f]{64}', obs['fingerprint']):
+                raise CleanupError(f'{path}: {name}: corrupt head/fingerprint')
+            for key in ('first_seen_at', 'last_activity_at', 'last_seen_at'):
+                if isinstance(obs.get(key), bool) or not isinstance(obs.get(key), (int, float)) or not math.isfinite(obs[key]):
+                    raise CleanupError(f'{path}: {name}: invalid {key}')
+        return data
+
+    def validate_root(self, repo, record, records=None):
+        name, raw = record['name'], record['path']
+        if not safe_name(name):
+            raise CleanupError('Unsafe registered workspace name')
+        expected = Path(repo['managed_root']) / repo.get('directory_aliases', {}).get(name, name)
+        if str(absolute(raw, 'registered root')) != str(expected):
+            raise CleanupError(f'Expected managed path {expected}')
+        no_symlinks(expected)
+        if not expected.is_dir():
+            raise CleanupError(f'{expected}: missing workspace')
+        if records and sum(r['path'] == raw for r in records.values()) != 1:
+            raise CleanupError('Duplicate registered root')
+        no_symlinks(expected / '.jj/repo')
+        if self.shared(expected) != self.shared(repo['root']):
+            raise CleanupError('Foreign shared store')
+        if self.head(expected) != record['head']:
+            raise CleanupError('Candidate and registered head disagree')
+        info = expected.stat()
+        return (info.st_dev, info.st_ino)
+
+    @staticmethod
+    def fingerprint(root, limit=15):
+        started = time.monotonic()
+        digest = hashlib.sha256()
+        info = Path(root).stat()
+        digest.update(json.dumps([info.st_dev, info.st_ino, info.st_mode]).encode())
+        def walk(directory, relative):
+            if time.monotonic() - started > limit:
+                raise CleanupError(f'{root}: inventory exceeded {limit}s')
+            before = directory.stat()
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+            for entry in entries:
+                if time.monotonic() - started > limit:
+                    raise CleanupError(f'{root}: inventory exceeded {limit}s')
+                if not relative and entry.name in ('.jj', '.git'):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                rel = relative + '/' + entry.name if relative else entry.name
+                target = os.readlink(entry.path) if stat.S_ISLNK(info.st_mode) else None
+                values = [rel, info.st_mode, info.st_dev, info.st_ino, info.st_size,
+                          info.st_mtime_ns, info.st_ctime_ns, target]
+                digest.update(json.dumps(values, ensure_ascii=True).encode())
+                if stat.S_ISDIR(info.st_mode):
+                    walk(Path(entry.path), rel)
+                after = os.stat(entry.path, follow_symlinks=False)
+                if (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode) != (
+                        after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_mode):
+                    raise CleanupError(f'{root}: tree changed during inspection')
+            after = directory.stat()
+            if (before.st_ino, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_ino, after.st_mtime_ns, after.st_ctime_ns):
+                raise CleanupError(f'{root}: directory changed during inspection')
+        try:
+            walk(Path(root), '')
+        except OSError as exc:
+            raise CleanupError(f'{root}: cannot inspect filesystem: {exc}') from exc
+        return digest.hexdigest()
+
+    def activity(self):
+        now = time.time()
+        paths = set()
+        lsof_bin = shutil.which('lsof') or ('/usr/sbin/lsof' if os.path.exists('/usr/sbin/lsof') else None)
+        if lsof_bin:
+            output = execute([lsof_bin, '-n', '-P', '-a', '-u', str(os.getuid()), '-Fpn'],
+                             require_complete=True)
+            pid = None
+            for line in output.splitlines():
+                if line.startswith('p') and line[1:].isdigit():
+                    pid = int(line[1:])
+                elif line.startswith('n'):
+                    if pid is None:
+                        raise CleanupError('Incomplete process evidence')
+                    name = line[1:]
+                    if name.startswith('/'):
+                        paths.add(name.removesuffix(' (deleted)'))
+                elif line.startswith('f') and pid is not None:
+                    # lsof emits file identifiers implicitly even with -Fpn.
+                    continue
+                else:
+                    raise CleanupError('Incomplete process evidence')
+            if not pid:
+                raise CleanupError('Empty process evidence')
+        directory = self.state_root / 'leases'
+        no_symlinks(directory)
+        if directory.exists():
+            if not directory.is_dir() or directory.stat().st_uid != os.getuid():
+                raise CleanupError(f'{directory}: inaccessible lease directory')
+            try:
+                for path in directory.iterdir():
+                    if path.name.startswith('.'):
+                        continue
+                    if path.is_symlink():
+                        raise CleanupError(f'{path}: symlinked lease')
+                    try:
+                        lease = load_json(path)
+                        if (not isinstance(lease.get('pid'), int) or isinstance(lease['pid'], bool) or
+                                lease['pid'] <= 0 or
+                                not isinstance(lease.get('active'), bool) or
+                                not isinstance(lease.get('updated_at'), (int, float)) or
+                                isinstance(lease['updated_at'], bool) or
+                                not math.isfinite(lease['updated_at']) or
+                                not isinstance(lease.get('workspaces'), list) or
+                                any(not isinstance(p, str) or not p.startswith('/') for p in lease['workspaces'])):
+                            raise CleanupError(f'{path}: invalid lease')
+                    except CleanupError:
+                        if now - path.stat().st_mtime <= 300:
+                            raise
+                        continue
+                    if lease['active'] and -5 <= now - lease['updated_at'] <= 300 and lease['pid'] > 0:
+                        try:
+                            os.kill(lease['pid'], 0)
+                        except ProcessLookupError:
+                            continue
+                        except PermissionError as exc:
+                            raise CleanupError(f'{path}: cannot verify lease PID') from exc
+                        paths.update(lease['workspaces'])
+                if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
+                    raise CleanupError(f'{directory}: unreadable/unwritable lease directory')
+            except OSError as exc:
+                raise CleanupError(f'{directory}: {exc}') from exc
+        return paths
+
+    @staticmethod
+    def active(root, paths):
+        root = str(root)
+        return any(p == root or p.startswith(root + '/') for p in paths)
+
+    def inventory(self, repo, update=False, remote=None, paths=None, activity_error=None):
+        records = self.records(repo)
+        state = self.read_state(repo)
+        now = time.time()
+        rows = []
+        invoking = os.environ.get('JJ_WORKSPACE_ROOT', os.getcwd())
+        protected = {Path(repo['root']).resolve(), Path(self.shared(repo['root'])).parents[1],
+                     Path(invoking).resolve()}
+        base = ws_base()
+        for name, record in records.items():
+            row = dict(record, classification='observing', idle_seconds=0, unlanded_count=None,
+                       archive_id='-', reason='Full observation grace', remote_evidence='fresh' if update and remote else 'cached/unverified')
+            rows.append(row)
+            root = Path(record['path'])
+            if name == 'default' or root in protected:
+                row.update(classification='kept', reason='Primary/default/invoking workspace')
+                continue
+            if '/' in name or not is_within(root, base):
+                row.update(classification='kept', reason='Remote or non-local workspace outside JJ_WORKSPACES_DIR')
+                continue
+            if name in repo.get('exclude_workspaces', []):
+                row.update(classification='kept', reason='Excluded by configuration')
+                continue
+            try:
+                row['identity'] = self.validate_root(repo, record, records)
+                fingerprint = self.fingerprint(root)
+                row['fingerprint'] = fingerprint
+                obs = state['observations'].get(name)
+                is_active = self.active(root, paths or set())
+                changed = (not obs or any(obs[key] != value for key, value in
+                           [('root', str(root)), ('head', record['head']), ('fingerprint', fingerprint)]) or
+                           now < obs['last_seen_at'] or now < obs['last_activity_at'])
+                if update:
+                    first = obs['first_seen_at'] if obs and obs['root'] == str(root) else now
+                    obs = {'root': str(root), 'head': record['head'], 'fingerprint': fingerprint,
+                           'first_seen_at': first, 'last_activity_at': now if changed or is_active else obs['last_activity_at'],
+                           'last_seen_at': now}
+                    state['observations'][name] = obs
+                row['idle_seconds'] = max(0, int(now - obs['last_activity_at'])) if obs and not changed else 0
+                row['unlanded_count'] = self.unlanded(repo, record['head'], remote)
+                if (root / '.jj/cleanup-keep').exists() or (root / '.jj/cleanup-keep').is_symlink():
+                    row.update(classification='kept', reason='Explicit .jj/cleanup-keep')
+                elif activity_error:
+                    row.update(classification='blocked', reason=activity_error)
+                elif is_active:
+                    row.update(classification='active', reason='Live process or agent activity')
+                elif row['idle_seconds'] >= self.config['archive_idle_seconds']:
+                    row.update(classification='idle-candidate', reason='Seven-day recoverable archive')
+                elif row['idle_seconds'] >= self.config['merged_idle_seconds'] and row['unlanded_count'] == 0:
+                    row.update(classification='merged-candidate', reason='Ancestry landed' if update else 'Cached ancestry; run must refresh origin')
+            except (CleanupError, OSError) as exc:
+                row.update(classification='blocked', reason=str(exc))
+        if update:
+            atomic_json(self.state_path(repo), state)
+        return rows
+
+    def operation(self, repo):
+        return self.jj(repo['root'], 'op', 'log', '-n', '1', '--no-graph', '-T', 'id').strip()
+
+    def checkout(self, repo, row):
+        output = self.jj(row['path'], 'debug', 'working-copy')
+        match = re.search(r'Current operation: OperationId\("([0-9a-f]+)"\)', output)
+        if not match:
+            raise CleanupError('Cannot parse native checkout operation')
+        op = match[1]
+        head = self.head(repo['root'], row['name'] + '@', op=op)
+        if not re.fullmatch(r'[0-9a-f]{40,64}', head):
+            raise CleanupError('Cannot resolve historical checkout head')
+        return op, head
+
+    def manifests(self, repos):
+        if not self.archive_root.exists():
+            return []
+        no_symlinks(self.archive_root)
+        found = []
+        for repo in repos:
+            parent = self.archive_root / Path(repo['root']).name
+            no_symlinks(parent)
+            if not parent.exists():
+                continue
+            for entry in sorted(parent.iterdir()):
+                no_symlinks(entry)
+                path = entry / 'manifest.json'
+                if not path.exists():
+                    raise CleanupError(f'{entry}: archive manifest missing')
+                no_symlinks(path)
+                data = load_json(path)
+                self.validate_manifest(repo, entry, data)
+                found.append((repo, entry, data))
+        return found
+
+    def validate_manifest(self, repo, entry, data):
+        required = ('archive_id', 'phase', 'repo_root', 'shared_repo', 'workspace_name',
+                    'workspace_root', 'reason', 'archived_at', 'registered_head',
+                    'checkout_head', 'checkout_operation', 'restore_revisions',
+                    'sparse_patterns', 'main_origin', 'fingerprint', 'retention_tags')
+        if any(key not in data for key in required):
+            raise CleanupError(f'{entry}: incomplete manifest')
+        name = data['workspace_name']
+        if not safe_name(name):
+            raise CleanupError(f'{entry}: invalid workspace name')
+        for key in ('registered_head', 'checkout_head', 'retirement_head'):
+            if key in data and (not isinstance(data[key], str) or not re.fullmatch(r'[0-9a-f]{40,64}', data[key])):
+                raise CleanupError(f'{entry}: invalid {key}')
+        if (not isinstance(data['checkout_operation'], str) or
+                not re.fullmatch(r'[0-9a-f]{128}', data['checkout_operation']) or
+                not isinstance(data['fingerprint'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['fingerprint']) or
+                isinstance(data['archived_at'], bool) or not isinstance(data['archived_at'], (int, float)) or
+                not math.isfinite(data['archived_at']) or data['reason'] not in ('merged', 'idle') or
+                (data['main_origin'] is not None and (not isinstance(data['main_origin'], str) or
+                 not re.fullmatch(r'[0-9a-f]{40,64}', data['main_origin'])))):
+            raise CleanupError(f'{entry}: corrupt archive metadata')
+        expected = Path(repo['managed_root']) / repo.get('directory_aliases', {}).get(name, name)
+        if (not safe_name(name) or entry.name != data['archive_id'] or
+                data['repo_root'] != repo['root'] or data['workspace_root'] != str(expected) or
+                data['shared_repo'] != self.shared(repo['root']) or
+                data['phase'] not in ('prepared', 'moved', 'archived', 'rolled-back', 'restoring',
+                                      'restore-failed', 'restored', 'blocked') or
+                not isinstance(data['restore_revisions'], list) or not data['restore_revisions'] or
+                any(not isinstance(r, str) or not re.fullmatch(r'[0-9a-f]{40,64}', r) for r in data['restore_revisions']) or
+                not isinstance(data['sparse_patterns'], list) or
+                any(not isinstance(p, str) for p in data['sparse_patterns']) or
+                not isinstance(data['retention_tags'], dict)):
+            raise CleanupError(f'{entry}: invalid archive manifest')
+        for tag, revision in data['retention_tags'].items():
+            if not re.fullmatch(r'jj-archive/[0-9a-f-]+/\d+', tag) or revision not in data['restore_revisions']:
+                raise CleanupError(f'{entry}: invalid retention tag')
+
+    def save_manifest(self, entry, data, phase):
+        data['phase'] = phase
+        atomic_json(entry / 'manifest.json', data)
+
+    def remove_pins(self, repo, data):
+        for tag, revision in data['retention_tags'].items():
+            # Never delete an independently changed tag.
+            try:
+                target = self.head(repo['root'], f'tags(exact:"{tag}")')
+            except CleanupError:
+                continue
+            if target == revision:
+                self.jj(repo['root'], 'tag', 'delete', tag)
+
+    def remove_observation(self, repo, name):
+        state = self.read_state(repo)
+        state['observations'].pop(name, None)
+        atomic_json(self.state_path(repo), state)
+
+    def rollback(self, repo, entry, data):
+        original, moved = Path(data['workspace_root']), entry / 'workspace'
+        registration = self.records(repo).get(data['workspace_name'])
+        matches = registration and registration['path'] == str(original) and registration['head'] == data.get('retirement_head', data['registered_head'])
+        if moved.exists():
+            if not original.exists() and matches:
+                no_symlinks(original.parent)
+                os.rename(moved, original)
+            else:
+                data['error'] = f'Rollback blocked; preserve {original} and {moved}'
+                self.save_manifest(entry, data, 'blocked')
+                return False
+        elif not original.exists() or not matches:
+            data['error'] = f'Rollback blocked; preserve {original} and {moved}'
+            self.save_manifest(entry, data, 'blocked')
+            return False
+        self.remove_pins(repo, data)
+        self.save_manifest(entry, data, 'rolled-back')
+        return True
+
+    def reconcile(self, repos):
+        for repo, entry, data in self.manifests(repos):
+            if data['phase'] in ('restoring',):
+                data['error'] = 'Interrupted restore; preserve archive and restore destination for inspection'
+                self.save_manifest(entry, data, 'restore-failed')
+                continue
+            if data['phase'] not in ('prepared', 'moved'):
+                continue
+            original, moved = Path(data['workspace_root']), entry / 'workspace'
+            registration = self.records(repo).get(data['workspace_name'])
+            if moved.exists() and not original.exists() and registration is None:
+                self.save_manifest(entry, data, 'archived')
+                self.remove_observation(repo, data['workspace_name'])
+            elif original.exists() and not moved.exists() and registration and (
+                    registration['path'] == str(original) and registration['head'] == data.get('retirement_head', data['registered_head'])):
+                self.remove_pins(repo, data)
+                self.save_manifest(entry, data, 'rolled-back')
+            elif moved.exists() and not original.exists() and registration:
+                self.rollback(repo, entry, data)
+            else:
+                data['error'] = f'Contradictory archive; preserve {original} and {moved}'
+                self.save_manifest(entry, data, 'blocked')
+
+    def check_pins(self, repo, row, revisions):
+        records = self.records(repo)
+        for revision in revisions:
+            for name, record in records.items():
+                if name == row['name']:
+                    continue
+                outstanding = self.jj(repo['root'], 'log', '-r',
+                    f'({record["head"]} & ancestors({revision})) ~ immutable()',
+                    '--no-graph', '-T', 'commit_id')
+                if outstanding:
+                    raise CleanupError('Retention would freeze another workspace')
+
+    def recheck(self, repo, row, remote, moved=None):
+        records = self.records(repo)
+        current = records.get(row['name'])
+        if not current or any(current[k] != row[k] for k in ('path', 'head')):
+            raise CleanupError('Registration changed during retirement')
+        original = Path(row['path'])
+        if moved is None:
+            if self.validate_root(repo, current, records) != tuple(row['identity']):
+                raise CleanupError('Workspace directory replaced')
+            target = original
+        else:
+            no_symlinks(moved)
+            if original.exists() or original.is_symlink():
+                raise CleanupError('Original path reused after move')
+            info = moved.stat()
+            if (info.st_dev, info.st_ino) != tuple(row['identity']):
+                raise CleanupError('Moved workspace replaced')
+            if self.shared(moved, relative_root=original) != self.shared(repo['root']):
+                raise CleanupError('Moved workspace shared store changed')
+            target = moved
+        if self.fingerprint(target) != row['fingerprint']:
+            raise CleanupError('Workspace files changed during retirement')
+        paths = self.activity()
+        if self.active(original, paths) or self.active(target, paths):
+            raise CleanupError('New activity during retirement')
+        if (target / '.jj/cleanup-keep').exists() or (target / '.jj/cleanup-keep').is_symlink():
+            raise CleanupError('New keep marker during retirement')
+        if remote and self.remote(repo) != remote:
+            raise CleanupError('Remote proof changed during retirement')
+
+    def archive(self, repo, row, remote):
+        if row['classification'] == 'merged-candidate':
+            # This is the only candidate snapshot in the cleanup engine.
+            old_fingerprint = row['fingerprint']
+            self.jj(row['path'], 'status', snapshot=True)
+            current = self.records(repo).get(row['name'])
+            if not current or self.fingerprint(row['path']) != old_fingerprint:
+                raise CleanupError('Workspace changed during snapshot')
+            self.validate_root(repo, current, self.records(repo))
+            row['head'] = current['head']
+            # Sweeper-created head changes do not reset content inactivity.
+            state = self.read_state(repo)
+            state['observations'][row['name']]['head'] = row['head']
+            atomic_json(self.state_path(repo), state)
+            if self.unlanded(repo, row['head'], remote) != 0:
+                if row['idle_seconds'] < self.config['archive_idle_seconds']:
+                    raise CleanupError('Unsnapshotted work: seven-day archival grace required')
+                row['classification'] = 'idle-candidate'
+        checkout_op, checkout_head = self.checkout(repo, row)
+        revisions = list(dict.fromkeys([self.substantive(repo, checkout_head),
+                                       self.substantive(repo, row['head'])]))
+        self.check_pins(repo, row, revisions)
+        archive_uuid = str(uuid.uuid4())
+        archive_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + archive_uuid
+        parent = self.archive_root / Path(repo['root']).name
+        entry = parent / archive_id
+        data = {'schema_version': 1, 'archive_id': archive_id, 'phase': 'prepared',
+                'repo_root': repo['root'], 'shared_repo': self.shared(repo['root']),
+                'workspace_name': row['name'], 'workspace_root': row['path'],
+                'reason': 'merged' if row['classification'] == 'merged-candidate' else 'idle',
+                'archived_at': time.time(), 'registered_head': row['head'],
+                'registered_metadata': self.metadata(repo, row['head']),
+                'operation': self.operation(repo), 'checkout_head': checkout_head,
+                'checkout_operation': checkout_op, 'restore_revisions': revisions,
+                'sparse_patterns': self.jj(row['path'], 'sparse', 'list').splitlines(),
+                'main_origin': remote, 'fingerprint': row['fingerprint'], 'retention_tags': {}}
+        private_dir(parent)
+        private_dir(entry)
+        self.save_manifest(entry, data, 'prepared')
+        try:
+            for index, revision in enumerate(revisions):
+                tag = f'jj-archive/{archive_uuid}/{index}'
+                # Record the intended pin before creating it for crash recovery.
+                data['retention_tags'][tag] = revision
+                self.save_manifest(entry, data, 'prepared')
+                self.check_pins(repo, row, [revision])
+                self.jj(repo['root'], 'tag', 'set', tag, '-r', revision)
+                current = self.records(repo).get(row['name'])
+                if not current or current['path'] != row['path']:
+                    raise CleanupError('Registration changed while retaining work')
+                if current['head'] != row['head']:
+                    # JJ moves this workspace onto an anonymous child when its
+                    # own substantive head becomes immutable through our tag.
+                    meta = self.metadata(repo, current['head'])
+                    if not (meta['empty'] and not meta['description'] and meta['parents'] == [row['head']]):
+                        raise CleanupError('Unexpected head change while retaining work')
+                    if self.fingerprint(row['path']) != row['fingerprint']:
+                        raise CleanupError('Files changed while retaining work')
+                    row['head'] = current['head']
+                    data['retirement_head'] = row['head']
+                    self.save_manifest(entry, data, 'prepared')
+                    state = self.read_state(repo)
+                    state['observations'][row['name']]['head'] = row['head']
+                    atomic_json(self.state_path(repo), state)
+            self.recheck(repo, row, remote)
+            os.rename(row['path'], entry / 'workspace')
+            self.save_manifest(entry, data, 'moved')
+            self.recheck(repo, row, remote, moved=entry / 'workspace')
+            self.jj(repo['root'], 'workspace', 'forget', row['name'])
+            if row['name'] in self.records(repo):
+                raise CleanupError('Forgotten registration still present')
+            self.save_manifest(entry, data, 'archived')
+            self.remove_observation(repo, row['name'])
+        except (CleanupError, OSError) as exc:
+            data['error'] = str(exc)
+            # A successful forget followed by a state-write failure is archived,
+            # not permission to recreate a registration.
+            if row['name'] not in self.records(repo) and (entry / 'workspace').exists():
+                self.save_manifest(entry, data, 'archived')
+            else:
+                self.rollback(repo, entry, data)
+            raise CleanupError(f'{exc}; archive evidence {entry}') from exc
+        print(f'archived {row["name"]} ({data["reason"]}) {entry}')
+
+    @staticmethod
+    def content_tree(root):
+        result = {}
+        def walk(directory, prefix=''):
+            for entry in sorted(os.scandir(directory), key=lambda e: e.name):
+                if not prefix and entry.name == '.jj':
+                    continue
+                rel = f'{prefix}/{entry.name}' if prefix else entry.name
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    digest = hashlib.sha256()
+                    with open(entry.path, 'rb') as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                            digest.update(chunk)
+                    payload = digest.hexdigest()
+                elif stat.S_ISLNK(info.st_mode):
+                    payload = os.readlink(entry.path)
+                elif stat.S_ISDIR(info.st_mode):
+                    payload = None
+                else:
+                    raise CleanupError(f'{entry.path}: unsupported restore entry type')
+                if hasattr(os, 'listxattr'):
+                    try:
+                        attrs = {key: os.getxattr(entry.path, key, follow_symlinks=False).hex()
+                                 for key in os.listxattr(entry.path, follow_symlinks=False)}
+                    except OSError:
+                        attrs = {}
+                elif os.path.exists('/usr/bin/xattr'):
+                    # Apple's system Python omits the os xattr API.
+                    keys = execute(['/usr/bin/xattr', '-s', entry.path]).splitlines()
+                    attrs = {key: ''.join(execute(['/usr/bin/xattr', '-p', '-x', '-s', key, entry.path]).split())
+                             for key in keys}
+                else:
+                    attrs = {}
+                result[rel] = (info.st_mode, payload, attrs)
+                if stat.S_ISDIR(info.st_mode):
+                    walk(entry.path, rel)
+        walk(root)
+        return result
+
+    def restore(self, archive_id, name=None):
+        if not safe_name(archive_id):
+            raise CleanupError('Unsafe archive ID')
+        matches = [(r, e, d) for r, e, d in self.manifests(self.config['repositories']) if d['archive_id'] == archive_id]
+        if len(matches) != 1:
+            raise CleanupError('Archive ID not found or ambiguous')
+        repo, entry, data = matches[0]
+        if data['phase'] not in ('archived', 'restored'):
+            raise CleanupError(f'{entry}: archive phase {data["phase"]}; inspect before restoring')
+        target_name = name or data['workspace_name']
+        if not safe_name(target_name) or target_name == 'default':
+            raise CleanupError('Unsafe restore workspace name')
+        target = Path(repo['managed_root']) / (target_name if name else repo.get('directory_aliases', {}).get(target_name, target_name))
+        no_symlinks(target)
+        if target.exists() or target_name in self.records(repo):
+            raise CleanupError(f'Restore collision: {target_name} at {target}')
+        source = entry / 'workspace'
+        no_symlinks(source)
+        before = self.content_tree(source)
+        data['restore_name'], data['restore_path'] = target_name, str(target)
+        self.save_manifest(entry, data, 'restoring')
+        try:
+            self.jj(repo['root'], 'workspace', 'add', '--name', target_name,
+                    '--sparse-patterns', 'full', '-r', data['restore_revisions'][0], target)
+            # JJ 0.40's ignore-working-copy workspace add leaves the *new*
+            # checkout at its pre-initialization operation. Materialize only
+            # this freshly created destination; never update an archive source.
+            self.jj(target, 'workspace', 'update-stale', snapshot=True)
+            args = ['sparse', 'set', '--clear']
+            for pattern in data['sparse_patterns']:
+                args.extend(['--add', pattern])
+            self.jj(target, *args, snapshot=True)
+            rsync_bin = shutil.which('rsync') or '/usr/bin/rsync'
+            rsync_flags = ['-a', '--extended-attributes'] if sys.platform == 'darwin' else ['-aX']
+            execute([rsync_bin, *rsync_flags, '--delete', '--exclude=/.jj/',
+                     '--', str(source) + '/', str(target) + '/'], timeout=300,
+                    env=dict(os.environ, PATH='/usr/bin:/bin:/usr/sbin:/sbin'))
+            if self.content_tree(source) != before or self.content_tree(target) != before:
+                raise CleanupError('Restore bytes/entries/modes/symlinks/xattrs mismatch')
+            print(self.jj(target, 'status', snapshot=True), end='')
+            if self.jj(target, 'sparse', 'list').splitlines() != data['sparse_patterns']:
+                raise CleanupError('Restore sparse patterns mismatch')
+            self.save_manifest(entry, data, 'restored')
+            print(f'restored {target_name} {target}; archive retained {entry}')
+        except (CleanupError, OSError) as exc:
+            data['error'] = str(exc)
+            self.save_manifest(entry, data, 'restore-failed')
+            raise CleanupError(f'Restore failed: {exc}; preserve {entry} and {target}') from exc
+
+    def status(self, repos):
+        try:
+            paths, error = self.activity(), None
+        except (CleanupError, OSError) as exc:
+            paths, error = set(), str(exc)
+        rows = []
+        for repo in repos:
+            try:
+                remote = self.remote(repo)
+            except CleanupError:
+                remote = None
+            rows.extend(self.inventory(repo, remote=remote, paths=paths, activity_error=error))
+        for repo, entry, data in self.manifests(repos):
+            if data['phase'] == 'rolled-back':
+                continue
+            classification = data['phase'] if data['phase'] in ('archived', 'restored') else 'blocked'
+            rows.append({'name': data['workspace_name'], 'classification': classification,
+                         'idle_seconds': 0, 'unlanded_count': None, 'path': str(entry / 'workspace'),
+                         'archive_id': data['archive_id'], 'reason': data.get('error', data['reason']),
+                         'restore_command': f'{self.restore_prefix} restore {data["archive_id"]}',
+                         'remote_evidence': 'cached/unverified'})
+        return rows
+
+    def run(self, repos, workspace=None, dry_run=False):
+        if not dry_run:
+            self.reconcile(repos)
+        try:
+            paths, error = self.activity(), None
+        except (CleanupError, OSError) as exc:
+            paths, error = set(), str(exc)
+        for repo in repos:
+            try:
+                remote = self.remote(repo, fetch=True)
+            except (CleanupError, OSError) as exc:
+                remote = None
+                print(f'blocked early merged retirement: {exc}')
+            try:
+                rows = self.inventory(repo, update=True, remote=remote, paths=paths, activity_error=error)
+            except (CleanupError, OSError) as exc:
+                print(f'blocked repository {repo["root"]}: {exc}')
+                continue
+            counts = {}
+            for row in rows:
+                counts[row['classification']] = counts.get(row['classification'], 0) + 1
+                if workspace and row['name'] != workspace:
+                    continue
+                if row['classification'] in ('merged-candidate', 'idle-candidate') and not dry_run:
+                    try:
+                        self.archive(repo, row, remote)
+                    except (CleanupError, OSError) as exc:
+                        print(f'blocked {row["name"]}: {exc}')
+                elif row['classification'] == 'blocked':
+                    print(f'blocked {row["name"]}: {row["reason"]}')
+            print(('dry-run ' if dry_run else '') + 'observed ' + ', '.join(f'{k}={v}' for k, v in sorted(counts.items())))
+
+
+def print_rows(rows, format):
+    if format == 'json':
+        print(json.dumps(rows, sort_keys=True, indent=2))
+        return
+    for row in rows:
+        fields = [row['name'], row['classification'], str(row['idle_seconds']),
+                  str(row['unlanded_count']) if row['unlanded_count'] is not None else 'unknown',
+                  row['path'], row['archive_id'], row['reason']]
+        if any(c in fields[4] for c in '\t\r\n'):
+            raise CleanupError('Root contains tabs/newlines')
+        fields = [re.sub(r'[\t\r\n]', ' ', f) for f in fields]
+        print(('\t' if format == 'tsv' else ' | ').join(fields))
+        if format == 'table' and row.get('restore_command'):
+            print('  ' + row['restore_command'])
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default=os.environ.get('JJ_CLEANUP_CONFIG', str(Path.home() / '.config/jj-workspace-cleanup/config.json')))
+    sub = parser.add_subparsers(dest='command', required=True)
+    inventory = sub.add_parser('status')
+    inventory.add_argument('--repo')
+    inventory.add_argument('--format', choices=('table', 'json', 'tsv'), default='table')
+    run = sub.add_parser('run')
+    run.add_argument('--repo')
+    run.add_argument('--workspace')
+    run.add_argument('--dry-run', action='store_true')
+    restore = sub.add_parser('restore')
+    restore.add_argument('archive_id')
+    restore.add_argument('--name')
+    args = parser.parse_args(argv)
+    try:
+        engine = Engine(policy(Path(args.config)), config_path=args.config)
+        if args.command == 'status':
+            print_rows(engine.status(engine.selected(args.repo)), args.format)
+        else:
+            with engine.lock() as acquired:
+                if acquired:
+                    if args.command == 'restore':
+                        engine.restore(args.archive_id, args.name)
+                    else:
+                        engine.run(engine.selected(args.repo), args.workspace, args.dry_run)
+        return 0
+    except (CleanupError, OSError, ValueError) as exc:
+        print(f'jj-workspace-cleanup: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

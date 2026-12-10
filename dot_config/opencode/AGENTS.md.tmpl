@@ -61,6 +61,17 @@ When a repository contains `.jj`, use Jujutsu (`jj --no-pager ...`) for status, 
 
 When you finish an implementation task whose result the user will review (a feature, fix or refactor of more than a few lines in a repository), tell the user the change directly in chat: what changed (files or areas), the key decisions made, what was verified with what evidence, and what remains unverified. Do not launch a review UI or hand-off tool unless the user asks for one.
 
+# Rex & Host Topology
+
+- Rex (`rex` CLI) is the shared terminal/host control plane across machines. Run `rex hosts list` and `rex -S <host> whoami` to confirm the target host before acting or claiming state.
+- Hosts:
+  - `macbook`: local Rex server listens on a local Unix socket only (connects outbound to other hosts).
+  - `agentvm`: isolated NixOS VM on Tailscale (`rex -S agentvm`, `https://agent@serverbox.tail03615b.ts.net:7298`).
+  - `serverbox`: NixOS host on Tailscale (`rex -S serverbox`, `https://leanm@serverbox.tail03615b.ts.net:7297`).
+  - `android`: physical Android phone running Rex Node (`dev.leanmiguel.rexnode`) on LAN port `27297` (`rex -S android`, `http://192.168.50.50:27297`) inside a sandboxed ARM64 Debian PRoot. It has no `pm`, `am`, or `/storage`, so ADB/package installs cannot run inside `rex -S android`; ship Android APK updates to the phone via **Dev Store** (or `rex -S android cp` when copying files to PRoot `$HOME`).
+- Verify live CLI flags, running processes, and target host state directly instead of guessing.
+- Never ask the user to run commands or check state manually on `macbook`, `ryzen`, `serverbox`, `agentvm`, or `android` when you can run it yourself via `ssh` or `rex -S <host>`.
+
 {{ if eq .chezmoi.os "darwin" -}}
 # macOS (`macbook`)
 

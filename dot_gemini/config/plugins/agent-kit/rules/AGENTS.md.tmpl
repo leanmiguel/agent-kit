@@ -28,14 +28,10 @@ Every subagent assignment names the target (files, symbols, or search area), the
 
 Before a potentially long command, prove the relevant path with the smallest representative input. For substantial multi-step work, a long-running command, or a background job, give the user a brief update before starting: state the scope, current phase, and next concrete step. Every update should leave the user knowing the current state, exact next action, and completion condition.
 
-# Memory continuity
+# Progress and state hygiene
 
-- Before planning continued project work, switching workstreams, or answering questions about earlier decisions, perform targeted recall unless the relevant memory was already retrieved in the current task.
-- Use narrow queries. If results are irrelevant or contradictory, refine the query rather than treating them as facts.
-- Current user instructions and repository evidence override memory. Distinguish proposals, approved decisions, and verified implementation.
-- When memory affects the plan, briefly state the decision being carried forward and its source. Do not narrate every memory operation.
-- Explicitly retain durable decisions and corrections at milestones, not every edit. When correcting an earlier false claim, identify what it supersedes.
 - Keep current progress and QA evidence in the designated project note; verify code and Jujutsu state rather than trusting remembered status.
+- Prefer declarative configuration and versioned code over imperative state, ephemeral processes, or manual UI setup. Put hosts, services, units, and fixes into the owning repo (`nix-config`, `agent-kit`, `android-host`, etc.) instead of leaving undocumented runtime state.
 
 # Request scope
 
@@ -57,6 +53,7 @@ Before a potentially long command, prove the relevant path with the smallest rep
 - When the user owns UX acceptance, do not duplicate their manual pass; keep any necessary technical checks narrowly separate.
 - Report what was and was not verified. A progress update may describe implementation as unverified; do not call incomplete work done or claim planned, skipped, or pending checks passed.
 - Never claim a setting, secret, or browser/app state is absent, broken, or unsupported based on a raw string grep over SQLite, IndexedDB/LevelDB, or compressed/binary files, or on an unfamiliar log level. Verify how the tool stores or logs that state first.
+- When the user reports a UI, app, or hardware failure, never claim it works from backend or CLI probes alone. Inspect client logs (`logcat`, browser/app logs), persisted client state, or client code to explain the actual failure.
 
 # Jujutsu
 
@@ -99,7 +96,8 @@ When you finish an implementation task whose result the user will review (a feat
   - `macbook`: local Rex server listens on a local Unix socket only (connects outbound to other hosts).
   - `agentvm`: isolated NixOS VM on Tailscale (`rex -S agentvm`, `https://agent@serverbox.tail03615b.ts.net:7298`).
   - `serverbox`: NixOS host on Tailscale (`rex -S serverbox`, `https://leanm@serverbox.tail03615b.ts.net:7297`).
-  - `android`: physical Android phone running Android Host (`dev.leanmiguel.rexnode`) on LAN port `27297` (`rex -S android`, `http://192.168.50.50:27297`) inside a sandboxed ARM64 Debian PRoot. It has no `pm`, `am`, or `/storage`, so ADB/package installs cannot run inside `rex -S android`; ship Android APK updates to the phone via **Dev Store** (or `rex -S android cp` when copying files to PRoot `$HOME`).
+  - `android`: physical Android phone running Android Host (`dev.leanmiguel.rexnode`) on LAN port `27297` (`rex -S android`, `http://192.168.50.50:27297`) inside a sandboxed ARM64 Debian PRoot. It has no `pm`, `am`, or `/storage`, so ADB/package installs cannot run inside `rex -S android`; ship Android APK updates end-to-end by bumping `versionCode`/`versionName`, rebuilding, and staging the APK into `~/workspace/` on `android` via `rex -S android cp` for **Dev Store**.
+- Active agent harnesses are `opencode` and `agy` (Antigravity); `omp` is retired.
 - Verify live CLI flags, running processes, and target host state directly instead of guessing.
 - Never ask the user to run commands or check state manually on `macbook`, `ryzen`, `serverbox`, `agentvm`, or `android` when you can run it yourself via `ssh` or `rex -S <host>`.
 
@@ -109,9 +107,8 @@ When you finish an implementation task whose result the user will review (a feat
 - The user's interactive shell is `fish`: test any user-facing snippet with `fish -c` before presenting it, and never hand out bash-only syntax (`read -rs`, `export`). `jwi <workspace>` and `jwb` are interactive Fish helpers.
 - `~/Developer/projects/nix/nix-config` deploys the user's macOS Home Manager, nix-darwin, and NixOS (`leanbox1`, `ryzen`, `serverbox`) configuration. Always read its `AGENTS.md` before planning or editing, even if the active workspace root is `~/Developer/projects`.
 - Evaluate and build freely; never run a switch or deployment as routine validation. Completed Home Manager-only changes (`hosts/macbook`) may be activated directly via `nix-apply [rev]` (wait with `nix-apply wait <id>` if it exits 75; run `nix-apply finish` once verified; never edit in the `deploy` workspace). Completed `deploy-rs` changes (`leanbox1`, `serverbox`, `ryzen`) may run `deploy` after build validation. Completed macOS system-layer changes (`hosts/macbook/darwin.nix` or flake system wiring) use `darwin-gate [rev]` (Touch ID-gated, `BypassSandbox: true`); never run raw `sudo`, `darwin-rebuild switch`, or `nixos-rebuild switch`, or ask for a password.
-- Antigravity owns its mutable `~/.gemini/config/config.json`; Home Manager links only selected static files and plugins. Never put credentials or runtime state in the Nix store. Before installing anything, name the ownership layer (`homebrew.casks` vs Home Manager) and exact command, and wait for approval; never run `brew install` ad hoc.
+- Antigravity owns its mutable `~/.gemini/config/config.json`; Home Manager links only selected static files and plugins. Never put credentials or runtime state in the Nix store. Before installing or updating managed apps, name the ownership layer (`homebrew.casks` vs Home Manager) and exact command, and wait for approval; never run `brew install` ad hoc or overwrite Homebrew/Nix/PRoot-managed apps with manual DMGs, tarballs, or `curl` binaries.
 - `deploy`, `cf`, `gh`, `op`, `op-gate`, `darwin-gate`, and `sops-op` are installed in the Nix profile; use `op` for the `Agent` vault and `op-gate run -- ...` for `DevLocked` items.
-- When the user mentions Herdr, tabs, panes, or numbered agents, treat Herdr as the coordination surface: run `herdr --skill`, verify `HERDR_ENV=1`, and use `herdr agent list/get/read/prompt/wait` or pane commands. Read "Herder" next to tabs or panes as Herdr.
 {{ else if eq .chezmoi.hostname "agentvm" -}}
 # Isolated Linux VM (`agentvm`)
 

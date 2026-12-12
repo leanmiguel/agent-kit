@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Test, restart, and health-check the local OpenCode V2 broker daemon."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+MANIFEST_PATH = Path.home() / ".config/agent-kit/repos.json"
+
+
+def resolve_repo_dir() -> Path:
+    if MANIFEST_PATH.is_file():
+        try:
+            data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            candidate = Path(data["projects_dir"]).expanduser() / "opencode-mobile"
+            if (candidate / "broker").is_dir():
+                return candidate
+        except Exception:
+            pass
+    for fallback in (
+        Path.home() / "workspace/projects/opencode-mobile",
+        Path.home() / "Developer/projects/opencode-mobile",
+    ):
+        if (fallback / "broker").is_dir():
+            return fallback
+    raise SystemExit("error: could not locate opencode-mobile/broker")
+
+
+def fetch_info(base_url: str, timeout: float = 2.0) -> dict | None:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/info", timeout=timeout) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify tests, restart the supervised broker, and wait for /api/info")
+    parser.add_argument("--url", default="http://127.0.0.1:14096", help="Broker base URL")
+    parser.add_argument("--fast", "--no-test", dest="skip_tests", action="store_true", help="Skip broker unit tests")
+    parser.add_argument("--timeout", type=float, default=12.0, help="Seconds to wait for respawned broker")
+    args = parser.parse_args(argv)
+
+    repo_dir = resolve_repo_dir()
+    if not args.skip_tests:
+        print(f"test: {repo_dir}/broker/tests", flush=True)
+        res = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "broker/tests", "-v"],
+            cwd=str(repo_dir),
+            check=False,
+        )
+        if res.returncode != 0:
+            print("abort: broker tests failed; live broker left untouched", file=sys.stderr)
+            return res.returncode
+
+    before = fetch_info(args.url)
+    old_pid = before.get("pid") if isinstance(before, dict) else None
+    if isinstance(old_pid, int) and old_pid > 1:
+        print(f"stop: sending SIGTERM to broker pid {old_pid}", flush=True)
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        print(f"info: no broker responding at {args.url}; waiting for supervisor", flush=True)
+
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        info = fetch_info(args.url, timeout=1.0)
+        if isinstance(info, dict):
+            new_pid = info.get("pid")
+            if isinstance(new_pid, int) and new_pid != old_pid:
+                print(f"ready: {json.dumps(info, separators=(',', ':'))}", flush=True)
+                return 0
+        time.sleep(0.25)
+
+    print(f"error: timed out waiting for new broker at {args.url}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

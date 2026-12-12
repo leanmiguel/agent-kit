@@ -1,0 +1,5 @@
+#!/bin/bash
+set -u
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+cd "$HOME/workspace/projects/opencode-mobile" || exit 1
+exec python3 -m broker --host 127.0.0.1 --port 14096 --dir "$HOME/workspace"

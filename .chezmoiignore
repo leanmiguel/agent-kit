@@ -3,3 +3,6 @@
 README.md
 **/__pycache__
 **/*.pyc
+{{ if eq .chezmoi.os "darwin" }}
+.config/rex-node/**
+{{ end }}

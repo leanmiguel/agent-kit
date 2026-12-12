@@ -122,7 +122,7 @@ When you finish an implementation task whose result the user will review (a feat
 
 - Set/honor `JJ_WORKSPACES_DIR="$HOME/workspace/jj-workspaces"` so `jw` and `jj-workspace-cleanup` place managed workspaces under `$HOME/workspace/jj-workspaces/<repository>/<purpose>`.
 - Use portable POSIX/Python tooling; there is no macOS `darwin-gate`, `nix-apply`, or `fish` dependency.
-- Canonical repos are declared in `~/.config/agent-kit/repos.json` (synced by `sync-projects` into `~/workspace/projects/<repo>`).
+- Canonical repos are declared in `~/.config/agent-kit/repos.json` (synced by `sync-projects` into `~/workspace/projects/<repo>`). `agent-kit` itself lives directly at `~/.local/share/chezmoi` (`chezmoi source-path`) — edit and apply it there with `chezmoi apply` instead of cloning a second copy under `projects/`.
 - Sessions (e.g. `opencode-mobile` or `agy`) may start from `~`, `~/workspace`, or another non-repo directory. When the CWD is not the target repo, check `~/.config/agent-kit/repos.json` / `~/workspace/projects/` for the relevant repository, read its `AGENTS.md` before planning or editing, and run commands/edits inside that repo (or a `jw` workspace).
 {{ else -}}
 # Linux environment

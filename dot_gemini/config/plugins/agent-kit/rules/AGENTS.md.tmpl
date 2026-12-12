@@ -99,7 +99,7 @@ When you finish an implementation task whose result the user will review (a feat
   - `macbook`: local Rex server listens on a local Unix socket only (connects outbound to other hosts).
   - `agentvm`: isolated NixOS VM on Tailscale (`rex -S agentvm`, `https://agent@serverbox.tail03615b.ts.net:7298`).
   - `serverbox`: NixOS host on Tailscale (`rex -S serverbox`, `https://leanm@serverbox.tail03615b.ts.net:7297`).
-  - `android`: physical Android phone running Rex Node (`dev.leanmiguel.rexnode`) on LAN port `27297` (`rex -S android`, `http://192.168.50.50:27297`) inside a sandboxed ARM64 Debian PRoot. It has no `pm`, `am`, or `/storage`, so ADB/package installs cannot run inside `rex -S android`; ship Android APK updates to the phone via **Dev Store** (or `rex -S android cp` when copying files to PRoot `$HOME`).
+  - `android`: physical Android phone running Android Host (`dev.leanmiguel.rexnode`) on LAN port `27297` (`rex -S android`, `http://192.168.50.50:27297`) inside a sandboxed ARM64 Debian PRoot. It has no `pm`, `am`, or `/storage`, so ADB/package installs cannot run inside `rex -S android`; ship Android APK updates to the phone via **Dev Store** (or `rex -S android cp` when copying files to PRoot `$HOME`).
 - Verify live CLI flags, running processes, and target host state directly instead of guessing.
 - Never ask the user to run commands or check state manually on `macbook`, `ryzen`, `serverbox`, `agentvm`, or `android` when you can run it yourself via `ssh` or `rex -S <host>`.
 
@@ -118,7 +118,7 @@ When you finish an implementation task whose result the user will review (a feat
 - Running as `agent` inside the isolated `agentvm` NixOS guest. There is no `darwin-gate`, `nix-apply`, or `fish`-only `jwi`/`jwb` requirement; use standard Linux paths and `~/.local/bin/jw`.
 - Persistent workspaces live under `~/Developer/work/jj-workspaces/<repository>/<purpose>`.
 {{ else if or (eq .chezmoi.os "android") (ne (env "ANDROID_ROOT") "") (eq (env "JJ_WORKSPACES_DIR") (printf "%s/workspace/jj-workspaces" .chezmoi.homeDir)) -}}
-# Android PRoot (`rex-android`)
+# Android PRoot (`android-host`)
 
 - Set/honor `JJ_WORKSPACES_DIR="$HOME/workspace/jj-workspaces"` so `jw` and `jj-workspace-cleanup` place managed workspaces under `$HOME/workspace/jj-workspaces/<repository>/<purpose>`.
 - Use portable POSIX/Python tooling; there is no macOS `darwin-gate`, `nix-apply`, or `fish` dependency.

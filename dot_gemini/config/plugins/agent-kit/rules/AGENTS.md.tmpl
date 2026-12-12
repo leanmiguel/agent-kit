@@ -69,6 +69,7 @@ When a repository contains `.jj`, use Jujutsu (`jj --no-pager ...`) for status, 
 - Authorization to implement includes creating and reshaping changes containing only the current request's work. Keep separable concerns in separate changes as work evolves instead of deferring cleanup until handoff.
 - Before completion, inspect the task's changes and adjacent graph. Correct accidental mixing, descriptions, and parentage, and verify that unrelated files are not included.
 - Rewriting pre-existing, user-authored, or published changes requires explicit authorization. Do not push unless explicitly requested.
+- **Promoting verified work (`nix-apply` style):** Once an authorized implementation passes its verification checks and any live reload/activation (e.g. `broker-reload` + live check, or `nix-apply finish`), automatically commit and advance local `main` to the verified tip without asking "looks good for main?" (leave a clean working tree in Git, or an empty working-copy change on top in Jujutsu). Keep `push` explicit unless requested.
 - Keep checks proportional; do not run `jj status` after every edit.
 - When rebasing a stack, use `jj rebase -s <root> -d <dest>` so descendants move together; do not use `jj rebase -r` on an interior commit unless intentionally orphaning its children.
 - If `main` moves concurrently, a rebase drops files, or a deploy overwrites a secret, stop immediately and report the state in 2–3 lines. Never loop on rebases or mint `-v2`/`-v3` tokens, files, or commits on your own.

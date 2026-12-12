@@ -1,0 +1,15 @@
+{
+  "projects_dir": "{{ if eq .chezmoi.os "darwin" }}{{ .chezmoi.homeDir }}/Developer/projects{{ else }}{{ .chezmoi.homeDir }}/workspace/projects{{ end }}",
+  "repos": [
+    "leanmiguel/opencode-mobile",
+    "leanmiguel/nix-config",
+    "leanmiguel/agent-kit",
+    "leanmiguel/rex-android",
+    "leanmiguel/notebook-syncer",
+    "leanmiguel/oh-my-pi-android-app",
+    "leanmiguel/omp-workspace-vault",
+    "leanmiguel/aw-web-widget",
+    "leanmiguel/onomin-homepage",
+    "leanmiguel/onomin-analyzer"
+  ]
+}

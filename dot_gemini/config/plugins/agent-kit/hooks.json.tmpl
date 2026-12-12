@@ -1,0 +1,16 @@
+{
+  "agent-kit-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"{{ .chezmoi.homeDir }}/.config/agent-kit/antigravity-guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,5 +1,6 @@
 .jj
 .jj/**
+AGENTS.md
 README.md
 **/__pycache__
 **/*.pyc

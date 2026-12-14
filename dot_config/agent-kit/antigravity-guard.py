@@ -393,7 +393,6 @@ def ensure_workspace(root: Path, conversation_id: str, abs_target: Path) -> Path
 
 def check_command_safety(command: str, cwd: str) -> dict | None:
     deny_patterns: list[tuple[str, str]] = [
-        (r"(^|[;&|()\s])sudo(\s|$)", "AGENTS.md forbids running sudo directly; use darwin-gate for macOS system switches."),
         (
             r"darwin-rebuild\s+switch",
             "Direct darwin-rebuild switch is blocked; use darwin-gate [rev] for Touch ID-gated system activation.",

@@ -12,5 +12,6 @@
 ## Repo landmines
 - **Keep repo-only files in `.chezmoiignore`:** any top-level doc (including `AGENTS.md` and `README.md`) must be listed in `.chezmoiignore` or `chezmoi apply` will write it directly into `$HOME`.
 - **Two Antigravity plugins on macOS:** `agent-kit` owns `~/.gemini/config/plugins/agent-kit/` (rules + guard) and `~/.gemini/config/skills.json` (`include_only: ["jj-restructure", "repo-contract"]`); `nix-config` owns `~/.gemini/config/plugins/macbook-local/` (Mac-only skills/MCP/hooks). Do not widen `skills.json` to load OpenCode's `reflect`/`catchup` into Antigravity.
+- **Two AGENTS rule templates:** `dot_config/opencode/AGENTS.md.tmpl` (OpenCode) and `dot_gemini/config/plugins/agent-kit/rules/AGENTS.md.tmpl` (Antigravity) render separately; add shared operating-rule changes to both, and keep harness-specific sections only where they differ.
 - **Cross-OS templates:** edits to `AGENTS.md.tmpl` or `repos.json.tmpl` render on macOS (`darwin`), `agentvm` (NixOS), and `android` (PRoot Debian)—keep OS branches intact.
 - **Edit location:** on Android, edit directly in `~/.local/share/chezmoi`; on macOS, push via `agent-kit-sync` so `~/.local/share/chezmoi` stays in lockstep with `~/Developer/projects/agent-kit`.

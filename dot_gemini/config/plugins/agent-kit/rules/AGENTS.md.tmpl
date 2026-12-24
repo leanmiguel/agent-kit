@@ -101,6 +101,12 @@ When you finish an implementation task whose result the user will review (a feat
 - Verify live CLI flags, running processes, and target host state directly instead of guessing.
 - Never ask the user to run commands or check state manually on `macbook`, `ryzen`, `serverbox`, `agentvm`, or `android` when you can run it yourself via `ssh` or `rex -S <host>`.
 
+# Agent surfaces
+
+- OpenCode and Antigravity (`agy`) are both first-class harnesses on every host. Anything exposed to agents — skills, rules, hooks, MCP configs, or agent-facing CLIs — must work in every active harness on that host and be discoverable without the user naming it.
+- Before adding or changing an agent surface, inspect the host's existing wired example across all harness config files (on macbook: `choose-nix-switch` is linked in both `nix-config/hosts/macbook/opencode.nix` and `antigravity.nix`) and read the host's agent working doc (`hosts/macbook/docs/agent-tools.md`). Do not assume the harness you are running in is the only one.
+- Update the host working doc in the same change, and verify every harness path exists (for a macbook skill: both `~/.config/opencode/skills/<name>/SKILL.md` and `~/.gemini/config/plugins/macbook-local/skills/<name>/SKILL.md`).
+
 {{ if eq .chezmoi.os "darwin" -}}
 # macOS (`macbook`)
 

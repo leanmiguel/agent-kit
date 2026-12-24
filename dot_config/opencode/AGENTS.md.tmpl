@@ -27,7 +27,7 @@
 
 # Jujutsu
 
-When a repository contains `.jj`, use Jujutsu (`jj --no-pager ...`) for status, changes, commits, bookmarks, and pushes. Do not substitute Git porcelain or initialize Jujutsu unless requested. Always pass `--no-pager` to `jj` in non-interactive tool commands so terminal pagers do not block execution.
+All synced repositories under `~/workspace/projects/` (and `agent-kit` itself at `~/.local/share/chezmoi`) are colocated Jujutsu repos: `.jj` alongside `.git`. Use Jujutsu (`jj --no-pager ...`) for status, changes, commits, bookmarks, and pushes — do not substitute Git porcelain. Always pass `--no-pager` to `jj` in non-interactive tool commands so terminal pagers do not block execution. If a repository is missing `.jj`, run `sync-projects` (it runs `jj git init --colocate`) instead of initializing manually or falling back to Git.
 
 ## Change ownership
 

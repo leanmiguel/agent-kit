@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Push agent-kit and fan out `chezmoi update` across local and Rex hosts."""
+"""Sync agent-kit via musubi (plus optional GitHub push) and fan out `agent-kit-apply follow`."""
 
 from __future__ import annotations
 
@@ -22,11 +22,28 @@ def run(cmd: list[str], cwd: Path | None = None, timeout: int = 60) -> subproces
 def find_source_repo() -> Path | None:
     for candidate in (
         Path.home() / "Developer/projects/agent-kit",
+        Path.home() / "workspace/projects/agent-kit",
         Path.home() / ".local/share/chezmoi",
     ):
         if (candidate / ".jj").exists() or (candidate / ".git").exists():
             return candidate
     return None
+
+
+def musubi_sync(repo: Path) -> bool:
+    if not (repo / ".jj" / "repo" / "musubi" / "hive.toml").exists():
+        return True
+    musubi = shutil.which("musubi")
+    if not musubi:
+        print("musubi: skipped (musubi not on PATH)", file=sys.stderr)
+        return False
+    res = run([musubi, "sync"], cwd=repo, timeout=90)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip()
+        print(f"musubi: FAILED ({repo}): {msg}", file=sys.stderr)
+        return False
+    print(f"musubi: ok ({repo})")
+    return True
 
 
 def push_repo(repo: Path) -> bool:
@@ -46,6 +63,17 @@ def push_repo(repo: Path) -> bool:
 
 
 def update_local() -> bool:
+    apply_bin = shutil.which("agent-kit-apply")
+    chezmoi_jj = Path.home() / ".local/share/chezmoi/.jj"
+    if apply_bin and chezmoi_jj.exists():
+        res = run([apply_bin, "follow", "--sync"], timeout=90)
+        if res.returncode != 0:
+            msg = (res.stderr or res.stdout).strip()
+            print(f"local: FAILED: {msg}", file=sys.stderr)
+            return False
+        print("local: ok")
+        return True
+
     chezmoi = shutil.which("chezmoi")
     if not chezmoi:
         print("local: skipped (chezmoi not on PATH)", file=sys.stderr)
@@ -71,7 +99,12 @@ def update_remote(rex: str, host: str, timeout: int) -> bool:
         print(f"{host}: skipped (unreachable)")
         return True
 
-    cmd = "export PATH=$HOME/.local/bin:$HOME/.nix-profile/bin:/opt/homebrew/bin:/run/current-system/sw/bin:$PATH; chezmoi update --no-tty"
+    cmd = (
+        "export PATH=$HOME/.local/bin:$HOME/.nix-profile/bin:/opt/homebrew/bin:/run/current-system/sw/bin:$PATH; "
+        "if [ -d \"$HOME/.local/share/chezmoi/.jj\" ] && command -v agent-kit-apply >/dev/null 2>&1; then "
+        "agent-kit-apply follow --sync; "
+        "else chezmoi update --no-tty; fi"
+    )
     created = run(
         [rex, "--timeout", "10s", "-S", host, "new", "agent-kit-sync", "--json", "--", "sh", "-c", cmd],
         timeout=20,
@@ -106,16 +139,17 @@ def update_remote(rex: str, host: str, timeout: int) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--no-push", action="store_true", help="Skip pushing local agent-kit before syncing")
+    parser.add_argument("--no-push", action="store_true", help="Skip pushing local agent-kit to origin before syncing")
     parser.add_argument("--local-only", action="store_true", help="Only update this host")
     parser.add_argument("--host", action="append", dest="hosts", help="Remote Rex host to sync (repeatable)")
     parser.add_argument("--timeout", type=int, default=60, help="Per-host wait timeout in seconds")
     args = parser.parse_args()
 
     ok = True
-    if not args.no_push:
-        repo = find_source_repo()
-        if repo:
+    repo = find_source_repo()
+    if repo:
+        ok = musubi_sync(repo) and ok
+        if not args.no_push:
             ok = push_repo(repo) and ok
 
     ok = update_local() and ok

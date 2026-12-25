@@ -1,6 +1,7 @@
 {
   "projects_dir": "{{ if eq .chezmoi.os "darwin" }}{{ .chezmoi.homeDir }}/Developer/projects{{ else }}{{ .chezmoi.homeDir }}/workspace/projects{{ end }}",
   "repos": [
+    "leanmiguel/agent-kit",
     "leanmiguel/opencode-mobile",
     "leanmiguel/nix-config",
     "leanmiguel/android-host",

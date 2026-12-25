@@ -2,6 +2,11 @@
 set -u
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 while true; do
-  chezmoi update --no-tty >/dev/null 2>&1 || true
-  sleep 3600
+  if [ -d "$HOME/.local/share/chezmoi/.jj" ] && command -v agent-kit-apply >/dev/null 2>&1; then
+    agent-kit-apply follow >/dev/null 2>&1 || true
+    sleep 120
+  else
+    chezmoi update --no-tty >/dev/null 2>&1 || true
+    sleep 3600
+  fi
 done

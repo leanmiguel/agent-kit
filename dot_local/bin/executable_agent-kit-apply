@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Apply `agent-kit` from the dedicated `apply` workspace at ~/.local/share/chezmoi.
+
+Layout on every host:
+  - Primary repo (`default` workspace, joined to musubi hive `agent-kit`):
+      ~/Developer/projects/agent-kit  (macOS)
+      ~/workspace/projects/agent-kit  (Linux / Android)
+  - Dedicated secondary `jj` workspace (`apply`, never edited directly):
+      ~/.local/share/chezmoi
+
+Commands:
+  agent-kit-apply [REV]                 Test REV (default: @ if non-empty else @-)
+  agent-kit-apply finish [--push]       Validate applied commit, move `main`, optional push
+  agent-kit-apply follow [--sync] [--force]
+                                        Advance `apply` to `main` and apply via chezmoi
+  agent-kit-apply status                Show `main`, local `apply@-`, and fleet apply copies
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import py_compile
+import shutil
+import subprocess
+import sys
+import tempfile
+
+APPLY_WORKSPACE_NAME = "apply"
+APPLY_ROOT = Path.home() / ".local" / "share" / "chezmoi"
+STATE_DIR = Path(
+    os.environ.get("AGENT_KIT_APPLY_STATE", Path.home() / ".local" / "state" / "agent-kit-apply")
+)
+LOCK_FILE = STATE_DIR / "apply.lock"
+APPLIED_FILE = STATE_DIR / "applied"
+
+
+class ApplyError(Exception):
+    pass
+
+
+def run_cmd(
+    cmd: list[str], cwd: Path | None = None, check: bool = True, timeout: int = 120
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout, check=False
+    )
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise ApplyError(f"{' '.join(cmd)} failed\n{detail}")
+    return result
+
+
+def jj(
+    *args: str,
+    repo: Path | None = None,
+    cwd: Path | None = None,
+    ignore_wc: bool = False,
+    check: bool = True,
+) -> str:
+    cmd = ["jj", "--no-pager", "--quiet"]
+    if ignore_wc:
+        cmd.append("--ignore-working-copy")
+    if repo is not None:
+        cmd.extend(["-R", str(repo)])
+    cmd.extend(args)
+    return run_cmd(cmd, cwd=cwd, check=check).stdout.strip()
+
+
+def commit_ids(rev: str, repo: Path, ignore_wc: bool = False) -> list[str]:
+    res = jj(
+        "log",
+        "--no-graph",
+        "-r",
+        rev,
+        "-T",
+        'commit_id ++ "\\n"',
+        repo=repo,
+        ignore_wc=ignore_wc,
+        check=False,
+    )
+    return [line.strip() for line in res.splitlines() if line.strip()]
+
+
+def single_commit(rev: str, repo: Path, ignore_wc: bool = False) -> str:
+    ids = commit_ids(rev, repo, ignore_wc=ignore_wc)
+    if len(ids) != 1:
+        raise ApplyError(f"rev {rev!r} resolved to {len(ids)} commits; expected exactly 1.")
+    return ids[0]
+
+
+def template(rev: str, expr: str, repo: Path, ignore_wc: bool = False) -> str:
+    return jj("log", "--no-graph", "-r", rev, "-T", expr, repo=repo, ignore_wc=ignore_wc)
+
+
+def try_lock() -> object:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK_FILE, "w", encoding="utf-8")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def read_applied() -> str | None:
+    try:
+        text = APPLIED_FILE.read_text(encoding="utf-8").strip()
+        return text or None
+    except FileNotFoundError:
+        return None
+
+
+def write_applied(commit: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = APPLIED_FILE.with_suffix(".tmp")
+    tmp.write_text(commit + "\n", encoding="utf-8")
+    os.replace(tmp, APPLIED_FILE)
+
+
+def ensure_apply_workspace() -> None:
+    if not (APPLY_ROOT / ".jj").exists():
+        raise ApplyError(
+            f"{APPLY_ROOT} is not a jj workspace; attach it with "
+            "`jj workspace add ~/.local/share/chezmoi --name apply -r main`."
+        )
+
+
+def primary_repo_root() -> Path:
+    if (APPLY_ROOT / ".jj").exists():
+        out = jj("workspace", "root", "--name", "default", repo=APPLY_ROOT, ignore_wc=True, check=False)
+        if out and Path(out).is_dir():
+            return Path(out)
+    for candidate in (
+        Path.home() / "Developer" / "projects" / "agent-kit",
+        Path.home() / "workspace" / "projects" / "agent-kit",
+    ):
+        if (candidate / ".jj").exists():
+            return candidate
+    raise ApplyError("could not locate primary agent-kit jj repository.")
+
+
+def repo_for_rev() -> Path:
+    cwd = Path.cwd()
+    probe = jj("workspace", "root", cwd=cwd, check=False)
+    if probe:
+        root = Path(probe)
+        if (root / ".chezmoiignore").exists() and (root / "dot_config" / "agent-kit").is_dir():
+            return root
+    return primary_repo_root()
+
+
+def validate_tree(root: Path) -> None:
+    chezmoi = shutil.which("chezmoi")
+    if not chezmoi:
+        raise ApplyError("chezmoi not found on PATH")
+
+    for rel in (
+        "dot_gemini/config/skills.json.tmpl",
+        "dot_config/agent-kit/repos.json.tmpl",
+    ):
+        path = root / rel
+        if not path.exists():
+            continue
+        rendered = subprocess.run(
+            [chezmoi, "execute-template", "--source", str(root)],
+            stdin=path.open("r", encoding="utf-8"),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if rendered.returncode != 0:
+            raise ApplyError(f"template render failed for {rel}:\n{rendered.stderr.strip()}")
+        try:
+            json.loads(rendered.stdout)
+        except json.JSONDecodeError as exc:
+            raise ApplyError(f"invalid JSON rendered from {rel}: {exc}") from exc
+
+    with tempfile.TemporaryDirectory(prefix="agent-kit-pyc-") as tmpdir:
+        for rel in (
+            "dot_config/agent-kit/antigravity-guard.py",
+            "dot_local/bin/executable_agent-kit-sync",
+            "dot_local/bin/executable_agent-kit-apply",
+            "dot_local/bin/executable_sync-projects",
+        ):
+            path = root / rel
+            if not path.exists():
+                continue
+            try:
+                py_compile.compile(
+                    str(path),
+                    cfile=str(Path(tmpdir) / (path.name + ".pyc")),
+                    doraise=True,
+                )
+            except py_compile.PyCompileError as exc:
+                raise ApplyError(f"py_compile failed for {rel}: {exc}") from exc
+
+    units_dir = root / "dot_config" / "rex-node" / "units"
+    if units_dir.is_dir():
+        bash = shutil.which("bash") or "/bin/bash"
+        for unit in sorted(units_dir.glob("executable_*.unit")):
+            run_cmd([bash, "-n", str(unit)])
+
+
+def switch_and_apply(commit: str) -> None:
+    chezmoi = shutil.which("chezmoi")
+    if not chezmoi:
+        raise ApplyError("chezmoi not found on PATH")
+
+    jj("workspace", "update-stale", repo=APPLY_ROOT, check=False)
+    jj("new", commit, repo=APPLY_ROOT)
+    validate_tree(APPLY_ROOT)
+    run_cmd([chezmoi, "apply", "--no-tty", "--source", str(APPLY_ROOT)])
+    write_applied(commit)
+
+
+def maybe_musubi_sync(repo: Path) -> None:
+    if not (repo / ".jj" / "repo" / "musubi" / "hive.toml").exists():
+        return
+    musubi = shutil.which("musubi")
+    if not musubi:
+        return
+    res = run_cmd([musubi, "sync"], cwd=repo, check=False, timeout=90)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip()
+        print(f"agent-kit-apply: warning: musubi sync failed: {msg}", file=sys.stderr)
+
+
+def cmd_apply(rev: str | None) -> int:
+    ensure_apply_workspace()
+    with try_lock():
+        repo = repo_for_rev()
+        if rev is None:
+            empty = template("@", "empty", repo)
+            rev = "@-" if empty == "true" else "@"
+        commit = single_commit(rev, repo)
+        short = template(commit, "change_id.short()", repo, ignore_wc=True)
+        switch_and_apply(commit)
+        print(f"agent-kit-apply: applied {short} ({commit[:12]}) in {APPLY_ROOT}")
+    return 0
+
+
+def cmd_follow(sync: bool, force: bool) -> int:
+    ensure_apply_workspace()
+    with try_lock():
+        if sync:
+            maybe_musubi_sync(primary_repo_root())
+        main_ids = commit_ids('bookmarks(exact:"main")', APPLY_ROOT, ignore_wc=True)
+        if len(main_ids) == 0:
+            print("agent-kit-apply: warning: `main` bookmark not found; skipping.", file=sys.stderr)
+            return 0
+        if len(main_ids) > 1:
+            print(
+                "agent-kit-apply: warning: `main` bookmark is conflicted (main??); skipping apply.",
+                file=sys.stderr,
+            )
+            return 0
+        main_commit = main_ids[0]
+        applied = read_applied()
+        current_ids = commit_ids(f"{APPLY_WORKSPACE_NAME}@-", APPLY_ROOT, ignore_wc=True)
+        current = current_ids[0] if len(current_ids) == 1 else None
+        if not force and applied == main_commit and current == main_commit:
+            return 0
+        switch_and_apply(main_commit)
+        short = template(main_commit, "change_id.short()", APPLY_ROOT, ignore_wc=True)
+        print(f"agent-kit-apply: followed main -> {short} ({main_commit[:12]})")
+    return 0
+
+
+def cmd_finish(push: bool) -> int:
+    ensure_apply_workspace()
+    chezmoi = shutil.which("chezmoi")
+    if not chezmoi:
+        raise ApplyError("chezmoi not found on PATH")
+
+    with try_lock():
+        applied = read_applied()
+        current = single_commit(f"{APPLY_WORKSPACE_NAME}@-", APPLY_ROOT)
+        if not applied or current != applied:
+            raise ApplyError(
+                "the apply workspace does not match the last applied commit; run `agent-kit-apply` first."
+            )
+        diff = run_cmd([chezmoi, "diff", "--source", str(APPLY_ROOT)], check=False)
+        if diff.returncode != 0 or diff.stdout.strip():
+            detail = (diff.stdout or diff.stderr).strip()
+            raise ApplyError(f"chezmoi diff is not clean:\n{detail}")
+        validate_tree(APPLY_ROOT)
+        jj("bookmark", "set", "main", "-r", current, repo=APPLY_ROOT)
+        short = template(current, "change_id.short()", APPLY_ROOT, ignore_wc=True)
+        print(f"agent-kit-apply: main moved to {short} ({current[:12]})")
+        if push:
+            repo = primary_repo_root()
+            jj("git", "push", repo=repo)
+            print(f"agent-kit-apply: pushed to origin from {repo}")
+    return 0
+
+
+def cmd_status() -> int:
+    ensure_apply_workspace()
+    main_ids = commit_ids('bookmarks(exact:"main")', APPLY_ROOT, ignore_wc=True)
+    if len(main_ids) == 1:
+        main_desc = template(
+            main_ids[0], 'change_id.short() ++ " " ++ description.first_line()', APPLY_ROOT, ignore_wc=True
+        )
+        print(f"main: {main_desc} ({main_ids[0][:12]})")
+    elif len(main_ids) > 1:
+        print(f"main: CONFLICTED ({len(main_ids)} targets)")
+    else:
+        print("main: missing")
+
+    applied = read_applied()
+    current_ids = commit_ids(f"{APPLY_WORKSPACE_NAME}@-", APPLY_ROOT, ignore_wc=True)
+    current = current_ids[0] if len(current_ids) == 1 else None
+    state = "in sync" if (applied and current and applied == current) else "out of sync"
+    print(f"apply@-: {(current or 'none')[:12]}  recorded: {(applied or 'none')[:12]}  ({state})")
+    wc = jj(
+        "log",
+        "--no-graph",
+        "-r",
+        "working_copies()",
+        "-T",
+        'working_copies ++ "  " ++ change_id.short() ++ "  " ++ description.first_line() ++ "\\n"',
+        repo=APPLY_ROOT,
+        ignore_wc=True,
+        check=False,
+    )
+    if wc:
+        print("working copies:")
+        for line in wc.splitlines():
+            print(f"  {line}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if not args or (len(args) == 1 and not args[0].startswith("-")):
+        return cmd_apply(args[0] if args else None)
+    if args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
+    parser = argparse.ArgumentParser(prog="agent-kit-apply")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_follow = sub.add_parser("follow", help="Advance apply workspace to main and apply")
+    p_follow.add_argument("--sync", action="store_true", help="Run musubi sync first")
+    p_follow.add_argument("--force", action="store_true", help="Apply even if main is already recorded")
+
+    p_finish = sub.add_parser("finish", help="Validate applied commit and move main to it")
+    p_finish.add_argument("--push", action="store_true", help="Run jj git push after promoting main")
+
+    sub.add_parser("status", help="Show main, local apply state, and fleet working copies")
+
+    parsed = parser.parse_args(args)
+    if parsed.cmd == "follow":
+        return cmd_follow(parsed.sync, parsed.force)
+    if parsed.cmd == "finish":
+        return cmd_finish(parsed.push)
+    if parsed.cmd == "status":
+        return cmd_status()
+    raise ApplyError(f"unknown command: {parsed.cmd}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except ApplyError as exc:
+        sys.exit(f"agent-kit-apply: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)

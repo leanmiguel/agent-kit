@@ -1,0 +1,8 @@
+#!/bin/bash
+set -u
+export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export XDG_STATE_HOME="$HOME/.local/state"
+export MUSUBI_SOCKET="/tmp/musubi-daemon.sock"
+mkdir -p "$HOME/.local/state/musubi"
+chmod 700 "$HOME/.local/state/musubi"
+exec musubi daemon

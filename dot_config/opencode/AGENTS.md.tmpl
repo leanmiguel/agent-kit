@@ -102,17 +102,6 @@ When you finish an implementation task whose result the user will review (a feat
 
 - Use portable POSIX/Python tooling and `~/.local/bin/jw` for Jujutsu workspace management.
 {{ end }}
-# Delegation (OpenCode)
-
-Dispatch specialists on these triggers without waiting to be asked. They apply on top of the read-only scope rules: investigation and research requests authorize delegating read-only work to `@explorer` and `@oracle`.
-
-- `@explorer`: discovery that needs 3 or more greps or reads across separate areas, repos or systems, or external docs and library research. Run independent searches in parallel.
-- `@oracle`: a problem that persists after 2 failed fix attempts, any design, architecture or trade-off recommendation, and review of a non-trivial change before handing it back.
-- `@fixer`: mechanical or multi-file edits with a clear spec, and parallel per-area lanes.
-- `@designer`: any UI/UX work.
-- Do directly: a single-file or under-20-line change, known paths, and work that is mostly context already held.
-- Subagent panes are off (`multiplexer.type = "none"`).
-
 # Vague first messages
 
 When the first message of a top-level session does not say what to do (only a link, "take a look", "can you check this"), open the reply with one line stating how you read it and where you start, for example `reading this as: check whether PROJ-456 was split into subtasks like the miro board, and split it if not. starting with the ticket and the board.` Then carry on without waiting for a reply; the user interrupts when the reading is wrong. Skip the line when the message already states the task, and on every later message.
